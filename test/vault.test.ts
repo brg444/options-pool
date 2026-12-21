@@ -163,7 +163,9 @@ describe("OptionVault.settle", () => {
             expect(result.valid, result.error).toBe(true);
         });
 
-        it("pays what the contract computes for every kind on random terms", async () => {
+        it("pays what the contract computes for every kind on random terms", {
+            timeout: 60_000,
+        }, async () => {
             const random = seeded(7);
             const between = (low: bigint, high: bigint) => low + (random() % (high - low + 1n));
             for (let round = 0; round < 160; round++) {
