@@ -1,0 +1,121 @@
+pragma arkade ^0.3.0;
+
+// Holder payoffs of OptionVault by kind, with prices in USD cents and the collateral in sats.
+//   0 covered call
+//   1 inverse limited put
+//   2 put spread, limit is the floor
+//   3 call spread, limit is the cap
+//   4 capped inverse put, limit is the floor
+//   5 USD-flat call spread, limit is the cap
+//   6 inverse straddle or strangle, strike is the put strike and limit the call strike
+//   7 capped call, limit is the cap
+library Payoffs {
+  const int DUST = 330;
+  const int Q_MAX = 1000000000;
+  const int PRICE_MAX = 1000000000;
+
+  function validateParams(int kind, int strike, int limit, int collateral) {
+    require(kind >= 0 && kind <= 7, "kind");
+    require(strike > 0 && strike <= PRICE_MAX, "strike");
+    require(collateral > DUST && collateral <= Q_MAX, "collateral");
+    if (kind == 0 || kind == 1) {
+      require(limit == 0, "limit unused");
+    }
+    if (kind == 2 || kind == 4) {
+      require(limit > 0 && limit < strike, "put limit");
+    }
+    if (kind == 3 || kind == 5 || kind == 7) {
+      require(limit > strike && limit <= PRICE_MAX, "call cap");
+    }
+    if (kind == 6) {
+      require(limit >= strike && limit <= PRICE_MAX, "strangle strikes");
+    }
+  }
+
+  function holderPayoff(int kind, int st, int strike, int limit, int collateral) int {
+    validateParams(kind, strike, limit, collateral);
+    require(st > 0 && st <= PRICE_MAX, "price");
+
+    int ph = 0;
+    if (kind == 0) {
+      if (st > strike) {
+        ph = collateral * (st - strike) / st;
+      }
+    }
+    if (kind == 1) {
+      if (st < strike) {
+        ph = collateral * (strike - st) / st;
+        if (ph > collateral) {
+          ph = collateral;
+        }
+      }
+    }
+    if (kind == 2) {
+      if (st <= limit) {
+        ph = collateral;
+      } else {
+        if (st < strike) {
+          ph = collateral * (strike - st) / (strike - limit);
+        }
+      }
+    }
+    if (kind == 3) {
+      if (st >= limit) {
+        ph = collateral;
+      } else {
+        if (st > strike) {
+          ph = collateral * (st - strike) / (limit - strike);
+        }
+      }
+    }
+    if (kind == 4) {
+      if (st <= limit) {
+        ph = collateral;
+      } else {
+        if (st < strike) {
+          int notional = collateral * limit / (strike - limit);
+          ph = notional * (strike - st) / st;
+          if (ph > collateral) {
+            ph = collateral;
+          }
+        }
+      }
+    }
+    if (kind == 5) {
+      if (st > strike) {
+        int capped = st;
+        if (capped > limit) {
+          capped = limit;
+        }
+        int notional = collateral * limit / (limit - strike);
+        ph = notional * (capped - strike) / st;
+        if (ph > collateral) {
+          ph = collateral;
+        }
+      }
+    }
+    if (kind == 6) {
+      if (st < strike) {
+        ph = collateral * (strike - st) / st;
+        if (ph > collateral) {
+          ph = collateral;
+        }
+      } else {
+        if (st > limit) {
+          ph = collateral * (st - limit) / st;
+        }
+      }
+    }
+    if (kind == 7) {
+      if (st > strike) {
+        int capped = st;
+        if (capped > limit) {
+          capped = limit;
+        }
+        ph = collateral * (capped - strike) / st;
+      }
+    }
+    require(ph >= 0 && ph <= collateral, "payoff bounds");
+    return ph;
+  }
+}

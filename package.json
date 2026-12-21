@@ -1,0 +1,57 @@
+{
+    "name": "arkade-options-sdk",
+    "version": "0.0.0",
+    "private": true,
+    "type": "module",
+    "description": "Bitcoin-settled options on Arkade: two contracts and the code to bind and spend them.",
+    "main": "./dist/index.cjs",
+    "module": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+        ".": {
+            "import": {
+                "types": "./dist/index.d.ts",
+                "default": "./dist/index.js"
+            },
+            "require": {
+                "types": "./dist/index.d.cts",
+                "default": "./dist/index.cjs"
+            }
+        }
+    },
+    "files": [
+        "dist"
+    ],
+    "sideEffects": false,
+    "engines": {
+        "node": ">=22.13.0"
+    },
+    "packageManager": "pnpm@10.26.2",
+    "scripts": {
+        "compile": "node scripts/compile.mjs",
+        "build": "tsup src/index.ts --format esm,cjs --dts --clean",
+        "test": "vitest run --exclude test/e2e",
+        "test:e2e": "vitest run test/e2e",
+        "format": "biome format --write .",
+        "lint": "biome format . && tsc --noEmit"
+    },
+    "dependencies": {
+        "@noble/hashes": "2.4.0"
+    },
+    "peerDependencies": {
+        "@arkade-os/sdk": "^0.5.24"
+    },
+    "devDependencies": {
+        "@arkade-os/compiler": "0.3.0",
+        "@arkade-os/sdk": "0.5.24",
+        "@arkade-os/vm": "0.1.0-rc.0",
+        "@biomejs/biome": "2.5.9",
+        "@noble/curves": "2.4.0",
+        "@scure/base": "2.4.0",
+        "@scure/btc-signer": "2.4.1",
+        "@types/node": "24.3.1",
+        "tsup": "8.5.0",
+        "typescript": "5.9.2",
+        "vitest": "4.1.12"
+    }
+}

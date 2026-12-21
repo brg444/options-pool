@@ -1,0 +1,11 @@
+{
+    "$schema": "https://biomejs.dev/schemas/2.5.9/schema.json",
+    "files": {
+        "includes": ["**", "!dist", "!.vscode", "!src/artifacts"]
+    },
+    "formatter": {
+        "indentStyle": "space",
+        "indentWidth": 4,
+        "lineWidth": 100
+    }
+}

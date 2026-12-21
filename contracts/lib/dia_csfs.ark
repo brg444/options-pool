@@ -1,0 +1,75 @@
+pragma arkade ^0.3.0;
+
+// BTC/USD fixing of an expiry, checked from the witness: a DIA OracleUpdate signed with EIP-712
+// by one of the two pinned DIA keys, and an oracle's BIP340 signature that picks it among the
+// prints DIA signed in the EXPIRY_LAG seconds after expiry.
+library DiaCsfs {
+  const int PRICE_MAX = 1000000000;
+  const int EXPIRY_LAG = 60;
+  const int GRID = 300;
+  const int SCALE = 10000000000000000;
+  const int HALF = 5000000000000000;
+
+  function word(int n) bytes {
+    return reverseBytes(int2bytes(n, 32));
+  }
+
+  function verifyFixing(
+    int expiry,
+    pubkey oraclePk,
+    int price,
+    int time,
+    int nonce,
+    int intentExpiry,
+    int diaKey,
+    signature sig,
+    signature oracleSig
+  ) int {
+    require(expiry > 1800, "expiry");
+    require(expiry % GRID == 0, "expiry grid");
+    require(checkTime(expiry + EXPIRY_LAG), "before expiry close");
+    require(price > 0, "nonpositive price");
+    require(time >= expiry, "sample before expiry");
+    require(time <= expiry + EXPIRY_LAG, "sample after close");
+
+    int q = price / SCALE;
+    int r = price % SCALE;
+    int st = q;
+    if (r >= HALF) {
+      st = q + 1;
+    }
+    require(st > 0, "price");
+    require(st <= PRICE_MAX, "price cap");
+
+    bytes body = 0x24e574fa7512cc24e9109b981256e33759d91bc2ee9b74a2bf633e013c0620b5
+      + 0xef9b6324ed493183babb66ed98fcf36e9bcb0243ae4c5a29fcd99184b08f1899
+      + 0xe6bbd6277e1bf288eed5e8d1780f9a50b239e86b153736bceebccf4ea79d90b3
+      + word(1050)
+      + word(nonce)
+      + word(intentExpiry)
+      + 0xee62665949c883f9e0f6f002eac32e00bd59dfe6c34e92a91c37d6a8322d6489
+      + word(price)
+      + word(time)
+      + 0xf5a695b63ab16fd8278cb1cf7d29f274a9574b64e0b894750e08c990fc8891bc;
+    bytes32 message = bytes32(digest(
+      0x1901
+        + 0xf57d55f057fd4aba6b1a7f8bccb6a3e826cf71fd34971f22a39d7ffd6e620fb3
+        + bytes32(digest(body, 4)),
+      4
+    ));
+    // Pinned DIA Lasernet BTC/USD signers (0 = active 0x6f8b0911..., 1 = secondary 0x10e34723...).
+    bytes diaPk = 0x1002b79a8537202478fb5285c4b580d32160471c2671ad8cc0711f9dd8c88f962277;
+    if (diaKey == 1) {
+      diaPk = 0x100211ee120bca9f272034d98b1b026bb4ab735ebeb5da8be6a69bf7ee0ea24cfd48;
+    } else {
+      require(diaKey == 0, "dia key");
+    }
+    require(checkSigFromStack(sig, diaPk, message), "dia");
+
+    let fixMsg = sha256(
+      bytes("BTCUSD-FIX") + bytes("fix") + int2bytes(expiry, 8) + int2bytes(st, 8) + int2bytes(time, 8)
+    );
+    require(checkSigFromStack(oracleSig, oraclePk, fixMsg), "oracle");
+    return st;
+  }
+}
