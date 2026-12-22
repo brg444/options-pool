@@ -39,3 +39,42 @@ jobs:
 
       - name: Build
         run: pnpm build
+
+  guards:
+    name: Contract Guard Coverage
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Check if contracts changed
+        id: diff
+        run: |
+          if git diff --name-only origin/${{ github.base_ref }}...HEAD -- contracts/ | grep -q .; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install pnpm
+        if: steps.diff.outputs.changed == 'true'
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        if: steps.diff.outputs.changed == 'true'
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: "pnpm"
+
+      - name: Install dependencies
+        if: steps.diff.outputs.changed == 'true'
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify every contract guard is tested
+        if: steps.diff.outputs.changed == 'true'
+        run: node scripts/check-guards.mjs
