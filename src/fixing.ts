@@ -14,14 +14,20 @@ export interface DiaPrint {
     signature: Uint8Array;
 }
 
+/** One fixing oracle's BIP-340 signature in the 2-of-3 quorum (`oracle: 0 | 1 | 2`). */
+export interface QuorumSignature {
+    oracle: 0 | 1 | 2;
+    signature: Uint8Array;
+}
+
 const CENT = 10n ** 16n;
 
-/** The price a vault settles at: `price` rounded half up to USD cents. */
+/** The price a shard settles at: `price` rounded half up to USD cents. */
 export function centsOf(price: bigint): bigint {
     return (price + CENT / 2n) / CENT;
 }
 
-/** The message an oracle signs with BIP340 to publish the fixing of `expiry`. */
+/** The message an oracle signs with BIP-340 to publish the fixing of `expiry`. */
 export function fixingDigest(expiry: bigint, print: DiaPrint): Uint8Array {
     const tag = new TextEncoder().encode("BTCUSD-FIXfix");
     const message = new Uint8Array(tag.length + 24);
