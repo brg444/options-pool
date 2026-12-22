@@ -2,6 +2,7 @@ import {
     arkade,
     EmulatorPacket,
     Extension,
+    OperatorKeyTweak,
     type ExtensionPacket,
     setArkPsbtField,
     Transaction,
@@ -9,7 +10,7 @@ import {
     VtxoTaprootTree,
 } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
-import { RawWitness } from "@scure/btc-signer";
+import { RawWitness, SigHash } from "@scure/btc-signer";
 import { DUST_SATS } from "./payoff";
 
 export const STATE_PACKET_TYPE = 32;
@@ -134,8 +135,11 @@ export class OnchainSpend {
                 index: coin.vout,
                 witnessUtxo: { script: contract.pkScript, amount: coin.value },
                 tapLeafScript: [leaf.tapLeafScript],
+                sighashType: SigHash.DEFAULT,
             });
             setArkPsbtField(tx, vin, VtxoTaprootTree, contract.tapTree);
+            const tweaks = contract.vtxoScript.operatorKeyTweaks(leaf);
+            if (tweaks.length > 0) setArkPsbtField(tx, vin, OperatorKeyTweak, tweaks);
             emulatorEntries.push({
                 vin,
                 script: leaf.arkadeScript,
