@@ -22,6 +22,9 @@ contract OptionShard(
 ) {
   const int STATE_PACKET = 32;
   const int STATE_SIZE = 128;
+  // Smallest amount settle pays out. It stays above dust after the largest fee share, so a
+  // settler cannot pick a fee that sweeps one side's payout to the other.
+  const int MIN_PAYOUT = 350;
 
   private function scriptBytes(ScriptPubKey spk) bytes {
     return int2bytes(spk.version, 1) + spk.program;
@@ -178,6 +181,8 @@ contract OptionShard(
     int locked = tx.input.current.value;
     require(locked <= SeriesPayoffs.Q_MAX, "shard cap");
     require(splitSats >= SeriesPayoffs.MIN_MINT && locked - splitSats >= SeriesPayoffs.MIN_MINT, "split min");
+    int feeFloor = maxSettleFeeSats * 20;
+    require(splitSats >= feeFloor && locked - splitSats >= feeFloor, "split fee floor");
 
     bytes state = readState(0);
     let shardSpk = tx.inputs[0].script;
@@ -328,7 +333,6 @@ contract OptionShard(
     require(this.activeInputIndex == 0, "shard is input 0");
     int locked = tx.input.current.value;
     require(locked >= SeriesPayoffs.MIN_MINT && locked <= SeriesPayoffs.Q_MAX, "shard bounds");
-    require(maxSettleFeeSats >= 0 && maxSettleFeeSats < locked - SeriesPayoffs.DUST, "maxSettleFee");
 
     bytes state = readState(0);
     ScriptPubKey longScript = { version: 1, program: substr(state, 32, 32) };
@@ -338,23 +342,35 @@ contract OptionShard(
     int longOwed = SeriesPayoffs.longPayoff(kind, st, strikeCents, limitCents, locked);
     int shortOwed = locked - longOwed;
 
-    int longFee = maxSettleFeeSats * longOwed / locked;
-    int shortFee = maxSettleFeeSats - longFee;
+    // Self-paid: one input and only the payouts, so what the outputs leave can only go to miners.
+    // Both sides bear that fee in proportion, so a settler cannot keep the other side's share.
+    // Sponsored: another input pays the fee and both sides receive their full amount.
+    int fee = 0;
+    if (tx.numInputs == 1) {
+      fee = locked - tx.outputs[0].value - tx.outputs[1].value;
+      require(fee <= maxSettleFeeSats && fee * 20 <= locked, "settle fee");
+    }
+    int longFee = fee * longOwed / locked;
     int longMin = longOwed - longFee;
-    int shortMin = shortOwed - shortFee;
-    int totalMin = locked - maxSettleFeeSats;
+    int shortMin = shortOwed - (fee - longFee);
+    int totalMin = locked - fee;
+    int payouts = 1;
 
     let out0 = tx.outputs[0].script;
     int out0Val = tx.outputs[0].value;
-    if (longMin > SeriesPayoffs.DUST && shortMin > SeriesPayoffs.DUST) {
+    if (longOwed >= MIN_PAYOUT && shortOwed >= MIN_PAYOUT) {
       require(out0 == longScript && out0Val >= longMin, "long short");
       require(tx.outputs[1].script == shortScript && tx.outputs[1].value >= shortMin, "short short");
+      payouts = 2;
     }
-    if (longMin <= SeriesPayoffs.DUST) {
+    if (longOwed < MIN_PAYOUT) {
       require(out0 == shortScript && out0Val >= totalMin, "short short");
     }
-    if (shortMin <= SeriesPayoffs.DUST && longMin > SeriesPayoffs.DUST) {
+    if (shortOwed < MIN_PAYOUT) {
       require(out0 == longScript && out0Val >= totalMin, "long short");
+    }
+    if (tx.numInputs == 1) {
+      require(tx.numOutputs == payouts + 1, "no fee skim");
     }
   }
 

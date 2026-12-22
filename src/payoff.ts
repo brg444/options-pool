@@ -1,4 +1,6 @@
 export const DUST_SATS = 330n;
+/** Smallest owed amount `settle` pays out. Still above dust after the largest fee share. */
+export const MIN_PAYOUT_SATS = 350n;
 export const MIN_MINT_SATS = 10_000n;
 export const MAX_SATS = 1_000_000_000n;
 export const MAX_PRICE_CENTS = 1_000_000_000n;
@@ -75,8 +77,8 @@ export interface SettlementSplit {
 }
 
 /**
- * Exact minimum payouts enforced by `OptionShard.settle` for a shard of `lockedSats`
- * given `settlementCents` and `feeSats` (0 <= feeSats <= maxSettleFeeSats).
+ * Exact payouts `OptionShard.settle` enforces for a shard of `lockedSats` that leaves `feeSats`
+ * to miners: at most `maxSettleFeeSats` and 5% of the shard, shared in proportion.
  */
 export function settlePayouts(
     terms: SeriesPayoffTerms,
@@ -86,18 +88,15 @@ export function settlePayouts(
 ): SettlementSplit {
     assertValid("settlement", {
         lockedSats: lockedSats >= MIN_MINT_SATS && lockedSats <= MAX_SATS,
-        feeSats: feeSats >= 0n && feeSats < lockedSats - DUST_SATS,
+        feeSats: feeSats >= 0n && feeSats * 20n <= lockedSats,
     });
     const longOwed = longPayoff(terms, settlementCents, lockedSats);
     const shortOwed = lockedSats - longOwed;
-    const longFee = (feeSats * longOwed) / lockedSats;
-    const shortFee = feeSats - longFee;
-    const longNet = longOwed - longFee;
-    const shortNet = shortOwed - shortFee;
     const total = lockedSats - feeSats;
-    if (longNet <= DUST_SATS) return { longSats: 0n, shortSats: total, feeSats };
-    if (shortNet <= DUST_SATS) return { longSats: total, shortSats: 0n, feeSats };
-    return { longSats: longNet, shortSats: shortNet, feeSats };
+    if (longOwed < MIN_PAYOUT_SATS) return { longSats: 0n, shortSats: total, feeSats };
+    if (shortOwed < MIN_PAYOUT_SATS) return { longSats: total, shortSats: 0n, feeSats };
+    const longSats = longOwed - (feeSats * longOwed) / lockedSats;
+    return { longSats, shortSats: total - longSats, feeSats };
 }
 
 export function assertPayoffTerms(terms: SeriesPayoffTerms): void {

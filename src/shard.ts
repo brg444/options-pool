@@ -117,10 +117,16 @@ export class OptionShard {
         });
     }
 
+    /** Smallest shard to mint or split to: at least 20 times the settlement fee cap. */
+    get minShardSats(): bigint {
+        const feeFloor = this.terms.maxSettleFeeSats * 20n;
+        return feeFloor > MIN_MINT_SATS ? feeFloor : MIN_MINT_SATS;
+    }
+
     /** Outputs (`shard` + `OP_RETURN` state packet) to mint a new shard from any L1 wallet tx. */
     mintOutputs(collateralSats: bigint, state: ShardState): TxOutput[] {
         assertValid("mint", {
-            collateralSats: collateralSats >= MIN_MINT_SATS && collateralSats <= MAX_SATS,
+            collateralSats: collateralSats >= this.minShardSats && collateralSats <= MAX_SATS,
         });
         return encodeShardMintOutputs(
             this.contract.pkScript,
@@ -344,7 +350,7 @@ export class OptionShard {
     ): OnchainSpend {
         const rem = coin.value - params.splitSats;
         assertValid("split", {
-            splitSats: params.splitSats >= MIN_MINT_SATS && rem >= MIN_MINT_SATS,
+            splitSats: params.splitSats >= this.minShardSats && rem >= this.minShardSats,
         });
         return new OnchainSpend(
             this.client,
@@ -495,7 +501,8 @@ export class OptionShard {
 
     /**
      * Permissionless post-expiry settlement with one DIA print and any 2-of-3 oracle signatures.
-     * Deducts `feeSats` (default `terms.maxSettleFeeSats`, 0 if paying via foreign fee input).
+     * `feeSats` is what a one-input spend leaves to miners, or 0 when `.fund()` pays the
+     * fee: the contract then owes both sides their full amount.
      */
     settle(
         coin: ShardCoin,

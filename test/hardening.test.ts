@@ -1,10 +1,31 @@
+import { UnknownPacket } from "@arkade-os/sdk";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { describe, expect, it } from "vitest";
-import { OnchainSpend, OptionShard, p2trScript, type ShardState } from "../src";
-import { client, DIA_PRINTS, keyPair, mintShardCoin, runOnchain, TERMS } from "./helpers";
+import {
+    centsOf,
+    encodeShardState,
+    fixingDigest,
+    longPayoff,
+    OnchainSpend,
+    OptionShard,
+    p2trScript,
+    type ShardState,
+    STATE_PACKET_TYPE,
+} from "../src";
+import {
+    client,
+    DIA_PRINTS,
+    keyPair,
+    l1WalletCoin,
+    mintShardCoin,
+    ORACLES,
+    runOnchain,
+    TERMS,
+} from "./helpers";
 
-const [{ expiry }] = DIA_PRINTS;
+const [{ expiry, print }] = DIA_PRINTS;
 const DEADLINE = expiry + 3_600n;
+const SETTLE_AT = expiry + 60n;
 const ALICE = keyPair(2);
 const BOB = keyPair(3);
 const MM = keyPair(5);
@@ -22,11 +43,25 @@ const stateOf = (long: Pair, short: Pair): ShardState => ({
 const sign = (digest: Uint8Array, pair: Pair) => schnorr.sign(digest, pair.secret);
 const spk = (pair: Pair) => p2trScript(pair.publicKey);
 const spkArg = (pair: Pair) => ({ program: pair.publicKey, version: 1n });
+const statePacket = (state: ShardState) =>
+    new UnknownPacket(STATE_PACKET_TYPE, encodeShardState(state));
+const quorum = () => {
+    const digest = fixingDigest(expiry, print);
+    return [
+        { oracle: 0 as const, signature: schnorr.sign(digest, ORACLES[0].secret) },
+        { oracle: 2 as const, signature: schnorr.sign(digest, ORACLES[2].secret) },
+    ] as const;
+};
 
 const shard = new OptionShard(client, { ...TERMS, maxSettleFeeSats: 2_000n });
 const { contract } = shard;
 const state = stateOf(ALICE, BOB);
 const mint = (owners = state) => mintShardCoin(contract.pkScript, 100_000n, owners);
+const paid = (spend: OnchainSpend) =>
+    spend
+        .fund([l1WalletCoin(20_000n, 41)])
+        .change(attackerScript)
+        .fee(2_000n);
 
 /** The Arkade Script opcode a spend fails on, so a case cannot pass for another reason. */
 async function failsOn(spend: OnchainSpend, fn: string, now: bigint, opcode: string) {
@@ -36,6 +71,43 @@ async function failsOn(spend: OnchainSpend, fn: string, now: bigint, opcode: str
 }
 
 describe("hardening", () => {
+    describe("valid", () => {
+        it("settles with a foreign fee input when both sides receive their full amount", async () => {
+            const spend = paid(shard.settle(mint(), state, print, quorum(), 0n));
+            const [res] = await runOnchain(spend, contract, "settle", SETTLE_AT);
+            expect(res.error).toBeUndefined();
+        });
+
+        it("settles with one input at any fee up to the cap, shared in proportion", async () => {
+            for (const feeSats of [300n, 2_000n]) {
+                const spend = shard.settle(mint(), state, print, quorum(), feeSats);
+                const [res] = await runOnchain(spend, contract, "settle", SETTLE_AT);
+                expect(res.error).toBeUndefined();
+                const paidOut = spend.baseOutputs.reduce((sum, out) => sum + out.amount, 0n);
+                expect(paidOut).toBe(100_000n - feeSats);
+            }
+        });
+
+        it("sweeps a payout below 350 sats whatever the fee, and pays one of 350", async () => {
+            for (const { strikeCents, owed } of [
+                { strikeCents: 5_276_542n, owed: 349n },
+                { strikeCents: 5_276_489n, owed: 350n },
+            ]) {
+                const series = new OptionShard(client, { ...shard.terms, strikeCents });
+                const cents = centsOf(print.price);
+                expect(longPayoff(series.terms, cents, 100_000n)).toBe(owed);
+                for (const feeSats of [0n, 2_000n]) {
+                    const coin = mintShardCoin(series.contract.pkScript, 100_000n, state);
+                    const spend = series.settle(coin, state, print, quorum(), feeSats);
+                    expect(spend.baseOutputs.length).toBe(owed < 350n ? 1 : 2);
+                    const funded = feeSats === 0n ? paid(spend) : spend;
+                    const [res] = await runOnchain(funded, series.contract, "settle", SETTLE_AT);
+                    expect(res.error).toBeUndefined();
+                }
+            }
+        });
+    });
+
     describe("invalid", () => {
         it("H1: rejects a netBurn leg replayed against another shard", async () => {
             const [coin0, coin1, coinX] = [
@@ -206,5 +278,110 @@ describe("hardening", () => {
                 await failsOn(spend, "netBurn", expiry, "OP_CHECKSIGFROMSTACK");
             });
         }
+
+        it("H4: rejects a split below 20 times the settlement fee cap", async () => {
+            const coin = mint();
+            const sig = sign(shard.splitDigest(coin, "short", 10_000n), BOB);
+            expect(() =>
+                shard.split(coin, state, { side: "short", splitSats: 10_000n, ownerSig: sig }),
+            ).toThrow("splitSats");
+            const spend = paid(
+                new OnchainSpend(
+                    client,
+                    [{ contract, fn: "split", args: [1n, 10_000n, sig], coin }],
+                    [
+                        { script: contract.pkScript, amount: 10_000n },
+                        { script: contract.pkScript, amount: 90_000n },
+                    ],
+                    [statePacket(state)],
+                ),
+            );
+            await failsOn(spend, "split", expiry, "OP_VERIFY");
+        });
+
+        it("H4: rejects a one-input settlement that pays the settler", async () => {
+            const { covenantInputs, baseOutputs } = shard.settle(mint(), state, print, quorum());
+            const spend = new OnchainSpend(client, covenantInputs, [
+                ...baseOutputs,
+                { script: attackerScript, amount: 400n },
+            ]).fee(1_600n);
+            await failsOn(spend, "settle", SETTLE_AT, "OP_NUMEQUALVERIFY");
+        });
+
+        it("H4: rejects a sponsored settlement that withholds the fee cap", async () => {
+            const { covenantInputs, baseOutputs } = shard.settle(mint(), state, print, quorum());
+            const spend = paid(new OnchainSpend(client, covenantInputs, baseOutputs));
+            await failsOn(spend, "settle", SETTLE_AT, "OP_VERIFY");
+        });
+
+        it("H4: rejects a split whose remainder is below 20 times the fee cap", async () => {
+            const coin = mint();
+            const sig = sign(shard.splitDigest(coin, "short", 90_000n), BOB);
+            const spend = paid(
+                new OnchainSpend(
+                    client,
+                    [{ contract, fn: "split", args: [1n, 90_000n, sig], coin }],
+                    [
+                        { script: contract.pkScript, amount: 90_000n },
+                        { script: contract.pkScript, amount: 10_000n },
+                    ],
+                    [statePacket(state)],
+                ),
+            );
+            await failsOn(spend, "split", expiry, "OP_VERIFY");
+        });
+
+        for (const [settler, victim] of [
+            [0, 1],
+            [1, 0],
+        ] as const) {
+            it(`H4: rejects an owner settling output ${settler} with the other's fee share`, async () => {
+                const { covenantInputs, baseOutputs } = shard.settle(
+                    mint(),
+                    state,
+                    print,
+                    quorum(),
+                );
+                const outputs = baseOutputs.map((out) => ({ ...out }));
+                outputs[settler]!.amount = 100_000n - outputs[victim]!.amount - 300n;
+                const spend = new OnchainSpend(client, covenantInputs, outputs).fee(300n);
+                await failsOn(spend, "settle", SETTLE_AT, "OP_VERIFY");
+            });
+        }
+
+        for (const [side, strikeCents] of [
+            ["Long", 18_000n],
+            ["Short", 5_276_542n],
+        ] as const) {
+            it(`H4: rejects a swept settlement that does not pay ${side}`, async () => {
+                const series = new OptionShard(client, { ...shard.terms, strikeCents });
+                const coin = mintShardCoin(series.contract.pkScript, 100_000n, state);
+                const { covenantInputs, baseOutputs } = series.settle(coin, state, print, quorum());
+                expect(baseOutputs).toEqual([
+                    { script: spk(side === "Long" ? ALICE : BOB), amount: 98_000n },
+                ]);
+                const outputs = [{ script: attackerScript, amount: 98_000n }];
+                const spend = new OnchainSpend(client, covenantInputs, outputs).fee(2_000n);
+                const [res] = await runOnchain(spend, series.contract, "settle", SETTLE_AT);
+                expect(res.error).toContain("OP_VERIFY");
+            });
+        }
+
+        it("M3: rejects a one-input fee above the cap or above 5% of the shard", async () => {
+            for (const [sats, feeSats] of [
+                [100_000n, 2_001n],
+                [10_000n, 501n],
+            ] as const) {
+                const coin = mintShardCoin(contract.pkScript, sats, state);
+                const { covenantInputs } = shard.settle(coin, state, print, quorum(), 0n);
+                const owed = longPayoff(shard.terms, centsOf(print.price), sats);
+                const long = owed - (feeSats * owed) / sats;
+                const spend = new OnchainSpend(client, covenantInputs, [
+                    { script: spk(ALICE), amount: long },
+                    { script: spk(BOB), amount: sats - feeSats - long },
+                ]).fee(feeSats);
+                await failsOn(spend, "settle", SETTLE_AT, "OP_VERIFY");
+            }
+        });
     });
 });
