@@ -7,6 +7,8 @@ const repo = resolve(new URL("../", import.meta.url).pathname);
 const files = [
     "contracts/option_shard.ark",
     "contracts/funding_coin.ark",
+    "contracts/option_shard_vtxo.ark",
+    "contracts/lib/shard_common.ark",
     "contracts/lib/dia_csfs.ark",
     "contracts/lib/series_payoffs.ark",
 ];
@@ -19,16 +21,16 @@ const COVERED = new Map([
         "Covered by funding_coin.ark:spend (require(tx.inputs[vin].sequence == CONFIRMATIONS)).",
     ],
     [
-        'option_shard.ark:readState:require(tx.inputs[vin].packet.has(STATE_PACKET), "missing state");',
-        "Covered by option_shard.ark:readState next line (tx.inputs[vin].packet(STATE_PACKET) emits OP_1 OP_EQUALVERIFY).",
+        'shard_common.ark:readState:require(tx.inputs[vin].packet.has(STATE_PACKET), "missing state");',
+        "Covered by shard_common.ark:readState next line (tx.inputs[vin].packet(STATE_PACKET) emits OP_1 OP_EQUALVERIFY).",
     ],
     [
-        'option_shard.ark:writeState:require(size(nextState) == STATE_SIZE, "next state size");',
+        'shard_common.ark:writeState:require(size(nextState) == STATE_SIZE, "next state size");',
         "Covered statically: every caller constructs nextState as 128 bytes from readState (128B) and 32B pubkey/bytes32.",
     ],
     [
-        'option_shard.ark:writeState:require(tx.packet.has(STATE_PACKET), "missing next state");',
-        "Covered by option_shard.ark:writeState next line (tx.packet(STATE_PACKET) == nextState emits OP_1 OP_EQUALVERIFY).",
+        'shard_common.ark:writeState:require(tx.packet.has(STATE_PACKET), "missing next state");',
+        "Covered by shard_common.ark:writeState next line (tx.packet(STATE_PACKET) == nextState emits OP_1 OP_EQUALVERIFY).",
     ],
     [
         'option_shard.ark:transfer:require(this.activeInputIndex == 0, "shard is input 0");',
@@ -37,6 +39,18 @@ const COVERED = new Map([
     [
         'option_shard.ark:transfer:require(minSats >= 0, "minSats");',
         'Covered by option_shard.ark:transfer (else branch require(minSats >= SeriesPayoffs.DUST, "sale dust")).',
+    ],
+    [
+        'option_shard_vtxo.ark:transfer:require(minSats >= 0, "minSats");',
+        'Covered by option_shard_vtxo.ark:transfer (else branch require(minSats >= SeriesPayoffs.DUST, "sale dust")).',
+    ],
+    [
+        'option_shard_vtxo.ark:settle:require(this.activeInputIndex == 0, "shard is input 0");',
+        'Covered by option_shard_vtxo.ark:settle (require(tx.numInputs == 1, "shard only") implies activeInputIndex == 0).',
+    ],
+    [
+        'option_shard_vtxo.ark:settleFallback:require(this.activeInputIndex == 0, "shard is input 0");',
+        'Covered by option_shard_vtxo.ark:settleFallback (require(tx.numInputs == 1, "shard only") implies activeInputIndex == 0).',
     ],
     [
         'option_shard.ark:split:require(this.activeInputIndex == 0, "shard is input 0");',
@@ -88,7 +102,7 @@ const COVERED = new Map([
     ],
     [
         'series_payoffs.ark:longPayoff:require(qty > 0 && qty <= Q_MAX, "qty");',
-        "Covered by option_shard.ark:enforceSettlement (locked >= SeriesPayoffs.MIN_MINT && locked <= SeriesPayoffs.Q_MAX).",
+        "Covered by enforceSettlement (locked >= MIN_MINT/MIN_VTXO_MINT && locked <= SeriesPayoffs.Q_MAX).",
     ],
     [
         'series_payoffs.ark:longPayoff:require(pay >= 0 && pay <= qty, "long bounds");',
@@ -124,6 +138,14 @@ const NEUTRALIZE = new Map([
         'require(size(bytes(ownerSig)) >= 0 && size(bytes(ownerPk)) >= 0 && size(msg) >= 0, "noop");',
     ],
     [
+        'require(checkSigFromStack(ownerSig, ownerPk, msg), "split sig");',
+        'require(size(bytes(ownerSig)) >= 0 && size(bytes(ownerPk)) >= 0 && size(msg) >= 0, "noop");',
+    ],
+    [
+        'require(checkSigFromStack(ownerSig, ownerPk, msg), "merge sig");',
+        'require(size(bytes(ownerSig)) >= 0 && size(bytes(ownerPk)) >= 0 && size(msg) >= 0, "noop");',
+    ],
+    [
         'require(tx.outputs[1].script == sellerScript, "seller script");',
         'require(tx.outputs[1].script.version >= 0 && sellerScript.version >= 0, "noop");',
     ],
@@ -132,12 +154,37 @@ const NEUTRALIZE = new Map([
         'require(tx.outputs[1].value >= 0 && minSats >= 0, "noop");',
     ],
     [
+        'require(out1 == sellerScript && out1Val >= minSats, "seller payment");',
+        'require(out1.version >= 0 && sellerScript.version >= 0 && out1Val >= 0 && minSats >= 0, "noop");',
+    ],
+    [
         'require(tx.outputs[0].script == shardSpk, "shard script");',
         'require(tx.outputs[0].script.version >= 0 && shardSpk.version >= 0, "noop");',
     ],
     [
+        'require(out0 == shardSpk, "shard script");',
+        'require(out0.version >= 0 && shardSpk.version >= 0, "noop");',
+    ],
+    [
         'require(tx.outputs[0].value == locked, "shard value");',
         'require(tx.outputs[0].value >= 0 && locked >= 0, "noop");',
+    ],
+    ['require(out0Val == locked, "shard value");', 'require(out0Val >= 0 && locked >= 0, "noop");'],
+    [
+        'require(out0 == shardSpk && out0Val == splitSats, "split child 0");',
+        'require(out0.version >= 0 && shardSpk.version >= 0 && out0Val >= 0 && splitSats >= 0, "noop");',
+    ],
+    [
+        'require(out1 == shardSpk && out1Val == locked - splitSats, "split child 1");',
+        'require(out1.version >= 0 && shardSpk.version >= 0 && out1Val >= 0 && locked >= 0 && splitSats >= 0, "noop");',
+    ],
+    [
+        'require(out0 == shardSpk && out0Val == total, "merged shard");',
+        'require(out0.version >= 0 && shardSpk.version >= 0 && out0Val >= 0 && total >= 0, "noop");',
+    ],
+    [
+        'require(out0 == shardSpk && out0Val == q0, "surviving shard");',
+        'require(out0.version >= 0 && shardSpk.version >= 0 && out0Val >= 0 && q0 >= 0, "noop");',
     ],
     [
         'require(splitSats >= feeFloor && locked - splitSats >= feeFloor, "split fee floor");',
@@ -148,28 +195,56 @@ const NEUTRALIZE = new Map([
         'require(size(state0) >= 0 && size(state1) >= 0, "noop");',
     ],
     [
-        'require(checkSigFromStack(longSig, longPk, msg), "long sig");',
-        'require(size(bytes(longSig)) >= 0 && size(bytes(longPk)) >= 0 && size(msg) >= 0, "noop");',
+        'require(checkSigFromStack(longSig, ShardCommon.longPk(state), msg), "long sig");',
+        'require(size(bytes(longSig)) >= 0 && size(state) >= 0 && size(msg) >= 0, "noop");',
     ],
     [
-        'require(checkSigFromStack(shortSig, shortPk, msg), "short sig");',
-        'require(size(bytes(shortSig)) >= 0 && size(bytes(shortPk)) >= 0 && size(msg) >= 0, "noop");',
+        'require(checkSigFromStack(shortSig, ShardCommon.shortPk(state), msg), "short sig");',
+        'require(size(bytes(shortSig)) >= 0 && size(state) >= 0 && size(msg) >= 0, "noop");',
+    ],
+    [
+        'require(checkSigFromStack(longSig, ShardCommon.longPk(state), msg), "long burn sig");',
+        'require(size(bytes(longSig)) >= 0 && size(state) >= 0 && size(msg) >= 0, "noop");',
+    ],
+    [
+        'require(checkSigFromStack(shortSig, ShardCommon.shortPk(state), msg), "short burn sig");',
+        'require(size(bytes(shortSig)) >= 0 && size(state) >= 0 && size(msg) >= 0, "noop");',
     ],
     [
         'require(q0 == q1 && q0 >= SeriesPayoffs.MIN_MINT && q0 <= SeriesPayoffs.Q_MAX, "matching size");',
         'require(q0 >= 0 && q1 >= 0, "noop");',
     ],
     [
-        'require(checkSigFromStack(longSig, longPk0, msg), "long0 sig");',
-        'require(size(bytes(longSig)) >= 0 && size(bytes(longPk0)) >= 0 && size(msg) >= 0, "noop");',
+        'require(q0 == q1 && q0 >= MIN_VTXO_MINT && q0 <= SeriesPayoffs.Q_MAX, "equal shards");',
+        'require(q0 >= 0 && q1 >= 0, "noop");',
     ],
     [
-        'require(checkSigFromStack(shortSig, shortPk1, msg), "short1 sig");',
-        'require(size(bytes(shortSig)) >= 0 && size(bytes(shortPk1)) >= 0 && size(msg) >= 0, "noop");',
+        'require(checkSigFromStack(longSig, ShardCommon.longPk(state0), msg), "long0 sig");',
+        'require(size(bytes(longSig)) >= 0 && size(state0) >= 0 && size(msg) >= 0, "noop");',
+    ],
+    [
+        'require(checkSigFromStack(shortSig, ShardCommon.shortPk(state1), msg), "short1 sig");',
+        'require(size(bytes(shortSig)) >= 0 && size(state1) >= 0 && size(msg) >= 0, "noop");',
+    ],
+    [
+        'require(checkSigFromStack(longSig, ShardCommon.longPk(state0), msg), "long0 netBurn sig");',
+        'require(size(bytes(longSig)) >= 0 && size(state0) >= 0 && size(msg) >= 0, "noop");',
+    ],
+    [
+        'require(checkSigFromStack(shortSig, ShardCommon.shortPk(state1), msg), "short1 netBurn sig");',
+        'require(size(bytes(shortSig)) >= 0 && size(state1) >= 0 && size(msg) >= 0, "noop");',
     ],
     [
         'require(out0 == longScript && out0Val >= longMin, "long short");',
         'require(out0.version >= 0 && longScript.version >= 0 && out0Val >= 0 && longMin >= 0, "noop");',
+    ],
+    [
+        'require(out0 == longScript && out0Val >= longOwed, "long short");',
+        'require(out0.version >= 0 && longScript.version >= 0 && out0Val >= 0 && longOwed >= 0, "noop");',
+    ],
+    [
+        'require(out1 == shortScript && out1Val >= shortOwed, "short short");',
+        'require(out1.version >= 0 && shortScript.version >= 0 && out1Val >= 0 && shortOwed >= 0, "noop");',
     ],
     [
         'require(tx.outputs[1].script == shortScript && tx.outputs[1].value >= shortMin, "short short");',
@@ -209,22 +284,25 @@ const NEUTRALIZE = new Map([
     ],
 ]);
 
+// `emergencySweep` is Bitcoin L1 CSV tapscript; `shortPayoff` is an unused helper; `reboard`
+// uses OP_INSPECTINTENTMESSAGE which @arkade-os/vm does not yet expose (verified live on arkd
+// in test/e2e/vtxo-option.test.ts).
+const SKIP_FNS = new Set(["emergencySweep", "shortPayoff", "reboard"]);
+
 const filterArg = process.argv.find((a) => a.startsWith("--lines="))?.slice(8);
 const onlyLines = filterArg ? new Set(filterArg.split(",").map(Number)) : null;
+const fileArg = process.argv.find((a) => a.startsWith("--file="))?.slice(7);
 
 const targets = [];
 for (const f of files) {
+    if (fileArg && f !== fileArg && !f.endsWith(`/${fileArg}`)) continue;
     const src = readFileSync(join(repo, f), "utf8");
     const lines = src.split("\n");
     let fn = "";
     for (let i = 0; i < lines.length; i++) {
         const m = lines[i].match(/function (\w+)/);
         if (m) fn = m[1];
-        if (
-            !/^\s*(require|payable)\(.*\);\s*$/.test(lines[i]) ||
-            fn === "emergencySweep" ||
-            fn === "shortPayoff"
-        ) {
+        if (!/^\s*(require|payable)\(.*\);\s*$/.test(lines[i]) || SKIP_FNS.has(fn)) {
             continue;
         }
         if (onlyLines && !onlyLines.has(i + 1)) continue;
@@ -255,7 +333,7 @@ function runAsync(cmd, args, cwd, timeoutMs = 45_000) {
     });
 }
 
-const VITEST_ARGS = [
+const BASE_VITEST_ARGS = [
     "run",
     "--pool=threads",
     "--maxWorkers=1",
@@ -265,6 +343,16 @@ const VITEST_ARGS = [
     "^(?!.*1,000 random)",
     "--bail=1",
 ];
+
+function vitestArgsFor(file) {
+    if (file === "contracts/option_shard_vtxo.ark") {
+        return [...BASE_VITEST_ARGS, "test/vtxo-shard.test.ts", "test/vtxo-guards.test.ts"];
+    }
+    if (file === "contracts/option_shard.ark" || file === "contracts/funding_coin.ark") {
+        return [...BASE_VITEST_ARGS, "--exclude", "test/vtxo-*.test.ts"];
+    }
+    return BASE_VITEST_ARGS;
+}
 
 function setupWorkdir(work) {
     mkdirSync(work, { recursive: true });
@@ -291,7 +379,7 @@ const baselineDir = join(rootTmp, "baseline");
 setupWorkdir(baselineDir);
 const baseline = await runAsync(
     join(baselineDir, "node_modules/.bin/vitest"),
-    VITEST_ARGS,
+    BASE_VITEST_ARGS,
     baselineDir,
     60_000,
 );
@@ -339,7 +427,7 @@ async function worker(id) {
         } else {
             const fast = await runAsync(
                 join(work, "node_modules/.bin/vitest"),
-                VITEST_ARGS,
+                vitestArgsFor(t.file),
                 work,
                 45_000,
             );
