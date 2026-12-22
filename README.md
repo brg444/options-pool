@@ -53,8 +53,8 @@ requirements, and security invariants.
   their Arkade batch expires by calling `reboard()` (signed by Long, Short, or either guardian;
   preserves exact script, collateral, and 128-byte packet `32` state on the new batch leaf).
   Because `arkd` controls the offchain tx graph, VTXO spends require no `FundingCoin`, no 2-block
-  wait, and no L1 miner fees, and `OptionShardVtxo` has not yet gone through the full independent
-  guard-deletion audit that L1 `OptionShard` has.
+  wait, and no L1 miner fees. Every offchain `arkTx` guard is covered by `scripts/check-guards.mjs`
+  (`reboard()` intent proofs are verified live against `arkd` in `test/e2e/vtxo-option.test.ts`).
 
 ## How `OptionShard` (L1 UTXO) Works
 
@@ -113,12 +113,13 @@ owner state on native offchain Arkade VTXOs:
 
 | Arkade Script in `contracts/` | TypeScript in `src/` | Public API (`src/index.ts`) |
 | --- | --- | --- |
-| `option_shard.ark` | `shard.ts` | `OptionShard` (`create`, `mintOutputs`, `transfer`, `fillSale`, `split`, `merge`, `burn`, `netBurn`, `settle`, `settleFallback`, `refresh`, digests), `encodeShardState`, `decodeShardState`, `p2trScript`, `scriptProgram` |
+| `option_shard.ark` | `shard.ts` | `OptionShard` (`create`, `mintOutputs`, `transfer`, `fillSale`, `split`, `merge`, `burn`, `netBurn`, `settle`, `settleFallback`, `refresh`, digests) |
 | `funding_coin.ark` | `funding.ts` | `FundingCoin` (`create`, `depositOutputs`, `input`, `withdraw`), `FundingInput`, `OWNER_PACKET_TYPE` |
-| `option_shard_vtxo.ark` | `vtxo-shard.ts` | `OptionShardVtxo` (`mintOutputs`, `buildMintTx`, `transfer`, `fillSale`, `split`, `merge`, `burn`, `netBurn`, `settle`, `settleFallback`, `buildReboardProof`, `reboard`, digests), `MIN_VTXO_MINT_SATS`, `VtxoShardTerms`, `ReboardParty` |
+| `option_shard_vtxo.ark` | `vtxo-shard.ts` | `OptionShardVtxo` (`create`, `mintOutputs`, `buildMintTx`, `transfer`, `fillSale`, `split`, `merge`, `burn`, `netBurn`, `settle`, `settleFallback`, `buildReboardProof`, `reboard`, digests), `MIN_VTXO_MINT_SATS`, `VtxoShardTerms`, `ReboardParty` |
+| `lib/shard_common.ark` | `state.ts`, `bytes.ts` | `encodeShardState`, `decodeShardState`, `p2trScript`, `scriptProgram`, `SHARD_STATE_SIZE`, `ShardState`, `Side` |
 | `lib/series_payoffs.ark` | `payoff.ts` | `SeriesKind`, `longPayoff`, `shortPayoff`, `settlePayouts`, `MIN_MINT_SATS`, `MAX_SETTLE_FEE_SATS`, `MIN_PAYOUT_SATS`, `DUST_SATS` |
 | `lib/dia_csfs.ark` | `fixing.ts` | `centsOf`, `fixingDigest`, `fallbackFixingDigest`, `FALLBACK_DELAY_SECONDS`, `DiaPrint`, `QuorumSignature` |
-| *(L1 PSBT composer)* | `onchain.ts` | `OnchainSpend`, `encodeShardMintOutputs`, `ANCHOR_SATS`, `ANCHOR_SCRIPT`, `STATE_PACKET_TYPE`, `ShardCoin`, `TxOutput` |
+| *(L1 PSBT composer & SDK boundary)* | `onchain.ts`, `sdk-internals.ts` | `OnchainSpend`, `encodeShardMintOutputs`, `ANCHOR_SATS`, `ANCHOR_SCRIPT`, `STATE_PACKET_TYPE`, `ShardCoin`, `TxOutput` |
 | *(BIP-68 timelocks)* | `timelock.ts` | `CONFIRMATIONS` |
 
 ## Commands
@@ -131,7 +132,7 @@ pnpm compile               # Compile contracts/ into src/artifacts/
 pnpm compile --check       # Verify src/artifacts/ matches contracts/
 pnpm lint                  # Check formatting and TypeScript types
 pnpm test                  # Run offline @arkade-os/vm tests (L1 + VTXO)
-node scripts/check-guards.mjs  # Verify every L1 contract guard is tested
+node scripts/check-guards.mjs  # Verify every L1 + VTXO contract guard is tested
 pnpm test:e2e              # Run regtest end-to-end tests against arkd v0.9.29 (L1 + VTXO)
 pnpm build                 # Build dist/
 ```

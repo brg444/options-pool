@@ -12,8 +12,10 @@ import {
 import { sha256 } from "@noble/hashes/sha2.js";
 import { base64, hex } from "@scure/base";
 import { RawWitness, SigHash } from "@scure/btc-signer";
+import { hashAll, le, varBytes } from "./bytes";
 import type { FundingInput } from "./funding";
 import { DUST_SATS } from "./payoff";
+import { requireOnchainCosigner } from "./sdk-internals";
 import { CONFIRMATIONS } from "./timelock";
 
 export const STATE_PACKET_TYPE = 32;
@@ -220,15 +222,8 @@ export class OnchainSpend {
 
     /** Build and submit to `arkd`'s `SubmitOnchainTx` (`cosignOnchainTx`) RPC. */
     async send(): Promise<string> {
-        const provider = (
-            this.client as unknown as {
-                arkProvider?: { cosignOnchainTx?: (psbtBase64: string) => Promise<string> };
-            }
-        ).arkProvider;
-        if (!provider?.cosignOnchainTx) {
-            throw new Error("Arkade client lacks arkProvider.cosignOnchainTx (SubmitOnchainTx)");
-        }
-        return provider.cosignOnchainTx(base64.encode(this.build().toPSBT()));
+        const cosignOnchainTx = requireOnchainCosigner(this.client);
+        return cosignOnchainTx(base64.encode(this.build().toPSBT()));
     }
 }
 
@@ -298,22 +293,4 @@ export function arkadeSighash(
         Uint8Array.of(0),
         le(0xffffffffn, 4),
     ]);
-}
-
-function hashAll(parts: readonly Uint8Array[]): Uint8Array {
-    const hash = sha256.create();
-    for (const part of parts) hash.update(part);
-    return hash.digest();
-}
-
-function le(n: bigint, size: number): Uint8Array {
-    return Uint8Array.from({ length: size }, (_, i) => Number((n >> BigInt(8 * i)) & 0xffn));
-}
-
-function varBytes(bytes: Uint8Array): Uint8Array {
-    const length =
-        bytes.length < 0xfd
-            ? Uint8Array.of(bytes.length)
-            : Uint8Array.of(0xfd, ...le(BigInt(bytes.length), 2));
-    return Uint8Array.from([...length, ...bytes]);
 }

@@ -1,0 +1,136 @@
+pragma arkade ^0.3.0;
+
+import "./dia_csfs.ark";
+
+// Shared state layout, introspection, and oracle fixing helpers for both Bitcoin L1
+// OptionShard and offchain OptionShardVtxo.
+//
+// 128-byte Extension packet 32 layout:
+//   [0..32)   longPk        (32B x-only pubkey)
+//   [32..64)  longProgram   (32B P2TR witness program)
+//   [64..96)  shortPk       (32B x-only pubkey)
+//   [96..128) shortProgram  (32B P2TR witness program)
+library ShardCommon {
+  const int STATE_PACKET = 32;
+  const int STATE_SIZE = 128;
+  const int FALLBACK_DELAY = 86400;
+
+  function scriptBytes(ScriptPubKey spk) bytes {
+    return int2bytes(spk.version, 1) + spk.program;
+  }
+
+  function outpointBytes(int vin) bytes {
+    return tx.inputs[vin].outpoint.txid + int2bytes(tx.inputs[vin].outpoint.vout, 4);
+  }
+
+  function readState(int vin) bytes {
+    require(tx.inputs[vin].packet.has(STATE_PACKET), "missing state");
+    bytes state = tx.inputs[vin].packet(STATE_PACKET);
+    require(size(state) == STATE_SIZE, "state size");
+    return state;
+  }
+
+  function writeState(bytes nextState) {
+    require(size(nextState) == STATE_SIZE, "next state size");
+    require(tx.packet.has(STATE_PACKET), "missing next state");
+    require(tx.packet(STATE_PACKET) == nextState, "next state mismatch");
+  }
+
+  function longPk(bytes state) pubkey {
+    return pubkey(substr(state, 0, 32));
+  }
+
+  function longScript(bytes state) ScriptPubKey {
+    return { version: 1, program: substr(state, 32, 32) };
+  }
+
+  function shortPk(bytes state) pubkey {
+    return pubkey(substr(state, 64, 32));
+  }
+
+  function shortScript(bytes state) ScriptPubKey {
+    return { version: 1, program: substr(state, 96, 32) };
+  }
+
+  function ownerPk(bytes state, int side) pubkey {
+    pubkey pk = pubkey(substr(state, 0, 32));
+    if (side == 1) {
+      pk = pubkey(substr(state, 64, 32));
+    }
+    return pk;
+  }
+
+  function withOwner(bytes state, int side, pubkey newPk, bytes32 newProgram) bytes {
+    bytes next = bytes(newPk) + newProgram + substr(state, 64, 64);
+    if (side == 1) {
+      next = substr(state, 0, 64) + bytes(newPk) + newProgram;
+    }
+    return next;
+  }
+
+  function netBurnState(bytes state0, bytes state1) bytes {
+    return substr(state1, 0, 64) + substr(state0, 64, 64);
+  }
+
+  // Canonical 2-of-3 oracle quorum (idx1 < idx2) paired with one pinned DIA print.
+  function verifyQuorumFixing(
+    int expiry,
+    pubkey oraclePk,
+    pubkey oracleB,
+    pubkey oracleC,
+    int price,
+    int time,
+    int nonce,
+    int intentExpiry,
+    int diaKey,
+    signature diaSig,
+    int idx1,
+    signature sig1,
+    int idx2,
+    signature sig2
+  ) int {
+    require(oracleB != oraclePk && oracleC != oraclePk && oracleB != oracleC, "distinct oracles");
+    require(idx1 == 0 || idx1 == 1, "idx1");
+    require(idx2 == 1 || idx2 == 2, "idx2");
+    require(idx1 < idx2, "ordered quorum");
+
+    pubkey pk1 = oraclePk;
+    if (idx1 == 1) {
+      pk1 = oracleB;
+    }
+    pubkey pk2 = oracleB;
+    if (idx2 == 2) {
+      pk2 = oracleC;
+    }
+
+    int st = DiaCsfs.verifyFixing(expiry, pk1, price, time, nonce, intentExpiry, diaKey, diaSig, sig1);
+    bytes32 fixMsg = sha256(
+      bytes("BTCUSD-FIX") + bytes("fix") + int2bytes(expiry, 8) + int2bytes(st, 8) + int2bytes(time, 8)
+    );
+    require(checkSigFromStack(sig2, pk2, fixMsg), "oracle quorum 2");
+    return st;
+  }
+
+  // 3-of-3 oracle fallback fixing open from expiry + 86400 when no DIA print exists.
+  function verifyFallbackFixing(
+    int expiry,
+    pubkey oraclePk,
+    pubkey oracleB,
+    pubkey oracleC,
+    int priceCents,
+    signature sig0,
+    signature sig1,
+    signature sig2
+  ) {
+    require(oracleB != oraclePk && oracleC != oraclePk && oracleB != oracleC, "distinct oracles");
+    require(expiry > 1800 && expiry % 300 == 0, "expiry");
+    require(checkTime(expiry + FALLBACK_DELAY), "before fallback");
+
+    bytes32 msg = sha256(
+      bytes("BTCUSD-FIX-FALLBACK") + int2bytes(expiry, 8) + int2bytes(priceCents, 8)
+    );
+    require(checkSigFromStack(sig0, oraclePk, msg), "oracle 0");
+    require(checkSigFromStack(sig1, oracleB, msg), "oracle 1");
+    require(checkSigFromStack(sig2, oracleC, msg), "oracle 2");
+  }
+}
