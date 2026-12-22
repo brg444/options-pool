@@ -5,6 +5,7 @@ import artifact from "./artifacts/OptionShard.json";
 import { centsOf, type DiaPrint, type QuorumSignature } from "./fixing";
 import { FundingCoin } from "./funding";
 import {
+    ANCHOR_SATS,
     encodeShardMintOutputs,
     OnchainSpend,
     type ShardCoin,
@@ -16,6 +17,7 @@ import {
     assertValid,
     DUST_SATS,
     MAX_SATS,
+    MAX_SETTLE_FEE_SATS,
     MIN_MINT_SATS,
     type SeriesPayoffTerms,
     settlePayouts,
@@ -573,52 +575,92 @@ export class OptionShard {
 
     /**
      * Permissionless post-expiry settlement with one DIA print and any 2-of-3 oracle signatures.
-     * `feeSats` is what a one-input spend leaves to miners, or 0 when `.fund()` pays the
-     * fee: the contract then owes both sides their full amount.
+     * `feeSats` is the total withheld from payouts in a one-input spend (miner fee + 240-sat P2A
+     * anchor), or 0 when `.fund()` pays both: the contract then owes both sides their full amount.
+     * Settlements always run at tx version 3 and wait for the shard's 2 confirmations.
      */
     settle(
         coin: ShardCoin,
         state: ShardState,
         print: DiaPrint,
         quorum: readonly [QuorumSignature, QuorumSignature],
-        feeSats = this.terms.maxSettleFeeSats,
+        feeSats = this.defaultSettleFee(),
     ): OnchainSpend {
         const [qA, qB] = quorum;
-        assertValid("quorum", {
-            distinct: qA.oracle !== qB.oracle,
-            feeSats: feeSats >= 0n && feeSats <= this.terms.maxSettleFeeSats,
-        });
+        assertValid("quorum", { distinct: qA.oracle !== qB.oracle });
         const [first, second] = qA.oracle < qB.oracle ? [qA, qB] : [qB, qA];
-        const split = settlePayouts(this.terms, centsOf(print.price), coin.value, feeSats);
+        return this.settlementSpend(
+            "settle",
+            [
+                print.price,
+                print.time,
+                print.nonce,
+                print.intentExpiry,
+                BigInt(print.key),
+                print.signature,
+                BigInt(first.oracle),
+                first.signature,
+                BigInt(second.oracle),
+                second.signature,
+            ],
+            coin,
+            state,
+            centsOf(print.price),
+            feeSats,
+        );
+    }
+
+    /**
+     * Permissionless fallback settlement open from `expiry + 86400` with all three oracle
+     * signatures when no DIA print exists. Shares the exact same v3 + anchor + payout rules
+     * as `settle()`.
+     */
+    settleFallback(
+        coin: ShardCoin,
+        state: ShardState,
+        priceCents: bigint,
+        signatures: readonly [Uint8Array, Uint8Array, Uint8Array],
+        feeSats = this.defaultSettleFee(),
+    ): OnchainSpend {
+        const [sig0, sig1, sig2] = signatures;
+        return this.settlementSpend(
+            "settleFallback",
+            [priceCents, sig0, sig1, sig2],
+            coin,
+            state,
+            priceCents,
+            feeSats,
+        );
+    }
+
+    private defaultSettleFee(): bigint {
+        return this.terms.maxSettleFeeSats >= ANCHOR_SATS ? this.terms.maxSettleFeeSats : 0n;
+    }
+
+    private settlementSpend(
+        fn: "settle" | "settleFallback",
+        args: arkade.ArkadeNestedValue[],
+        coin: ShardCoin,
+        state: ShardState,
+        priceCents: bigint,
+        feeSats: bigint,
+    ): OnchainSpend {
+        assertValid("settlement", {
+            feeSats:
+                feeSats === 0n ||
+                (feeSats >= ANCHOR_SATS && feeSats <= this.terms.maxSettleFeeSats),
+        });
+        const split = settlePayouts(this.terms, priceCents, coin.value, feeSats);
         const outputs = pairOutputs(
             split.longSats,
             p2trScript(state.longProgram),
             split.shortSats,
             p2trScript(state.shortProgram),
         );
-        const spend = this.spend(
-            [
-                {
-                    contract: this.contract,
-                    fn: "settle",
-                    args: [
-                        print.price,
-                        print.time,
-                        print.nonce,
-                        print.intentExpiry,
-                        BigInt(print.key),
-                        print.signature,
-                        BigInt(first.oracle),
-                        first.signature,
-                        BigInt(second.oracle),
-                        second.signature,
-                    ],
-                    coin,
-                },
-            ],
-            outputs,
-        );
-        return feeSats > 0n ? spend.fee(feeSats) : spend;
+        const spend = this.spend([{ contract: this.contract, fn, args, coin }], outputs)
+            .version(3)
+            .requireConfirmedShard(true);
+        return feeSats > 0n ? spend.fee(feeSats - ANCHOR_SATS) : spend;
     }
 
     /** Owner-signed L1 CSV clock refresh preserving exact script, value, and state packet. */
@@ -696,7 +738,7 @@ function assertTerms(client: arkade.Arkade, terms: ShardTerms): void {
         backupPks: distinct(terms.backupPks),
         distinctRoles: distinct(allKeys),
         maxSettleFeeSats:
-            terms.maxSettleFeeSats >= 0n && terms.maxSettleFeeSats < MIN_MINT_SATS - DUST_SATS,
+            terms.maxSettleFeeSats >= 0n && terms.maxSettleFeeSats <= MAX_SETTLE_FEE_SATS,
         emergencyDelaySeconds:
             operatorDelay !== undefined && terms.emergencyDelaySeconds >= operatorDelay,
     });

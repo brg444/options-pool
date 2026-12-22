@@ -139,7 +139,7 @@ describe("hardening", () => {
                     ),
                     shortSig: mmSig,
                 })
-                .fee(2_000n);
+                .fee(1_760n);
             await failsOn(hijack, "netBurn", expiry, "OP_CHECKSIGFROMSTACK");
         });
 
@@ -186,7 +186,7 @@ describe("hardening", () => {
                 [
                     { script: spk(ALICE), amount: 30_000n },
                     { script: spk(BOB), amount: 50_000n },
-                    { script: attackerScript, amount: 19_000n },
+                    { script: attackerScript, amount: 18_760n },
                 ],
             ).fee(1_000n);
             await failsOn(spend, "burn", expiry, "OP_CHECKSIGFROMSTACK");
@@ -210,8 +210,8 @@ describe("hardening", () => {
                 const sigs = { longSig: sign(digest, MM), shortSig: sign(digest, BOB) };
                 const params = { ...legs, ...sigs, deadline };
                 return fn === "burn"
-                    ? shard.burn(coin0, params).fee(2_000n)
-                    : shard.netBurn(coin0, state0, coin1, state1, params).fee(2_000n);
+                    ? shard.burn(coin0, params).fee(1_760n)
+                    : shard.netBurn(coin0, state0, coin1, state1, params).fee(1_760n);
             };
 
             it(`rejects a ${fn} from its deadline on`, async () => {
@@ -247,7 +247,7 @@ describe("hardening", () => {
                         longSig: sign(digest, forged === "long" ? ATTACKER : ALICE),
                         shortSig: sign(digest, forged === "short" ? ATTACKER : BOB),
                     })
-                    .fee(1_000n);
+                    .fee(760n);
                 await failsOn(spend, "burn", expiry, "OP_CHECKSIGFROMSTACK");
             });
 
@@ -273,7 +273,7 @@ describe("hardening", () => {
                         longSig: sign(digest, forged === "long" ? ATTACKER : MM),
                         shortSig: sign(digest, forged === "short" ? ATTACKER : MM),
                     })
-                    .fee(2_000n);
+                    .fee(1_760n);
                 await failsOn(spend, "netBurn", expiry, "OP_CHECKSIGFROMSTACK");
             });
         }
@@ -300,16 +300,16 @@ describe("hardening", () => {
 
         it("H4: rejects a one-input settlement that pays the settler", async () => {
             const { covenantInputs, baseOutputs } = shard.settle(mint(), state, print, quorum());
-            const spend = new OnchainSpend(client, covenantInputs, [
-                ...baseOutputs,
-                { script: attackerScript, amount: 400n },
-            ]).fee(1_600n);
+            const spend = new OnchainSpend(client, covenantInputs, baseOutputs)
+                .version(3)
+                .to(attackerScript, 400n)
+                .fee(1_360n);
             await failsOn(spend, "settle", SETTLE_AT, "OP_NUMEQUALVERIFY");
         });
 
         it("H4: rejects a sponsored settlement that withholds the fee cap", async () => {
             const { covenantInputs, baseOutputs } = shard.settle(mint(), state, print, quorum());
-            const spend = paid(new OnchainSpend(client, covenantInputs, baseOutputs));
+            const spend = paid(new OnchainSpend(client, covenantInputs, baseOutputs).version(3));
             await failsOn(spend, "settle", SETTLE_AT, "OP_VERIFY");
         });
 
@@ -343,7 +343,7 @@ describe("hardening", () => {
                 );
                 const outputs = baseOutputs.map((out) => ({ ...out }));
                 outputs[settler]!.amount = 100_000n - outputs[victim]!.amount - 300n;
-                const spend = new OnchainSpend(client, covenantInputs, outputs).fee(300n);
+                const spend = new OnchainSpend(client, covenantInputs, outputs).version(3).fee(60n);
                 await failsOn(spend, "settle", SETTLE_AT, "OP_VERIFY");
             });
         }
@@ -360,27 +360,27 @@ describe("hardening", () => {
                     { script: spk(side === "Long" ? ALICE : BOB), amount: 98_000n },
                 ]);
                 const outputs = [{ script: attackerScript, amount: 98_000n }];
-                const spend = new OnchainSpend(client, covenantInputs, outputs).fee(2_000n);
+                const spend = new OnchainSpend(client, covenantInputs, outputs)
+                    .version(3)
+                    .fee(1_760n);
                 const [res] = await runOnchain(spend, series.contract, "settle", SETTLE_AT);
                 expect(res.error).toContain("OP_VERIFY");
             });
         }
 
         it("M3: rejects a one-input fee above the cap or above 5% of the shard", async () => {
-            for (const [sats, feeSats] of [
-                [100_000n, 2_001n],
-                [10_000n, 501n],
-            ] as const) {
-                const coin = mintShardCoin(contract.pkScript, sats, state);
-                const { covenantInputs } = shard.settle(coin, state, print, quorum(), 0n);
-                const owed = longPayoff(shard.terms, centsOf(print.price), sats);
-                const long = owed - (feeSats * owed) / sats;
-                const spend = new OnchainSpend(client, covenantInputs, [
-                    { script: spk(ALICE), amount: long },
-                    { script: spk(BOB), amount: sats - feeSats - long },
-                ]).fee(feeSats);
-                await failsOn(spend, "settle", SETTLE_AT, "OP_VERIFY");
-            }
+            const coin = mintShardCoin(contract.pkScript, 100_000n, state);
+            const { covenantInputs } = shard.settle(coin, state, print, quorum(), 0n);
+            const owed = longPayoff(shard.terms, centsOf(print.price), 100_000n);
+            const feeSats = 2_001n;
+            const long = owed - (feeSats * owed) / 100_000n;
+            const spend = new OnchainSpend(client, covenantInputs, [
+                { script: spk(ALICE), amount: long },
+                { script: spk(BOB), amount: 100_000n - feeSats - long },
+            ])
+                .version(3)
+                .fee(feeSats - 240n);
+            await failsOn(spend, "settle", SETTLE_AT, "OP_VERIFY");
         });
 
         it("C1: rejects a refresh signed by a stranger", async () => {

@@ -274,12 +274,12 @@ describe("OptionShard.split & merge", () => {
     it("splits a shard into two child shards and merges them back", async () => {
         const shard = new OptionShard(client, TERMS);
         const state = stateOf(ALICE, BOB);
-        const coin = mintShardCoin(shard.contract.pkScript, 100_000n, state);
+        const coin = mintShardCoin(shard.contract.pkScript, 250_000n, state);
         const fee1 = deposit(2_000n);
 
-        const splitSig = schnorr.sign(shard.splitDigest(coin, "long", 40_000n), ALICE.secret);
+        const splitSig = schnorr.sign(shard.splitDigest(coin, "long", 100_000n), ALICE.secret);
         const splitTx = shard
-            .split(coin, state, { side: "long", splitSats: 40_000n, ownerSig: splitSig })
+            .split(coin, state, { side: "long", splitSats: 100_000n, ownerSig: splitSig })
             .fund(fee1)
             .change(p2trScript(ALICE.publicKey))
             .fee(500n)
@@ -290,8 +290,8 @@ describe("OptionShard.split & merge", () => {
 
         // Spend both newly created child shards into merge().
         recordTx(splitTx);
-        const child0 = { txid: splitTx.id, vout: 0, value: 40_000n };
-        const child1 = { txid: splitTx.id, vout: 1, value: 60_000n };
+        const child0 = { txid: splitTx.id, vout: 0, value: 100_000n };
+        const child1 = { txid: splitTx.id, vout: 1, value: 150_000n };
         const fee2 = deposit(2_000n);
         const mergeSpend = shard
             .merge(
@@ -311,8 +311,8 @@ describe("OptionShard.split & merge", () => {
 
     it("rejects merging two shards with different owners", async () => {
         const shard = new OptionShard(client, TERMS);
-        const coin0 = mintShardCoin(shard.contract.pkScript, 50_000n, stateOf(ALICE, BOB));
-        const coin1 = mintShardCoin(shard.contract.pkScript, 50_000n, stateOf(CHARLIE, BOB));
+        const coin0 = mintShardCoin(shard.contract.pkScript, 100_000n, stateOf(ALICE, BOB));
+        const coin1 = mintShardCoin(shard.contract.pkScript, 100_000n, stateOf(CHARLIE, BOB));
         const fee = deposit(2_000n);
         const spend = shard
             .merge(
@@ -351,7 +351,7 @@ describe("OptionShard.burn & netBurn", () => {
                 longSig,
                 shortSig,
             })
-            .fee(500n);
+            .fee(260n);
 
         const [res] = await runOnchain(spend, shard.contract, "burn", expiry - 1_000n);
         expect(res.error).toBeUndefined();
@@ -380,7 +380,7 @@ describe("OptionShard.burn & netBurn", () => {
                 longSig,
                 shortSig,
             })
-            .fee(500n)
+            .fee(260n)
             .build();
 
         const netResults = await runOnchain(netBurnTx, shard.contract, "netBurn", expiry - 500n);
@@ -434,7 +434,7 @@ describe("OptionShard.burn & netBurn", () => {
                 { script: mmScript, amount: 99_500n },
             ],
             [new UnknownPacket(STATE_PACKET_TYPE, badState)],
-        ).fee(500n);
+        ).fee(260n);
         const results = await runOnchain(tampered, shard.contract, "netBurn", expiry - 500n);
         expect(results.every((r) => !r.valid)).toBe(true);
     });
@@ -497,7 +497,7 @@ describe("OptionShard.burn & netBurn", () => {
                 { script: mmScript, amount: 99_500n },
             ],
             [new UnknownPacket(STATE_PACKET_TYPE, encodeShardState(stateOf(ALEX, KUKKS)))],
-        ).fee(500n);
+        ).fee(260n);
         const results = await runOnchain(mixed, shard.contract, ["burn", "netBurn"], expiry - 500n);
         expect(results[1]?.valid).toBe(false);
     });
@@ -539,7 +539,9 @@ describe("OptionShard.settle & refresh", () => {
                 spend.baseOutputs.map((o, idx) =>
                     idx === 0 ? { ...o, amount: o.amount - 1n } : o,
                 ),
-            ).fee(split.feeSats + 1n);
+            )
+                .version(3)
+                .fee(split.feeSats - 240n + 1n);
             const [badRes] = await runOnchain(
                 underpaid,
                 shard.contract,

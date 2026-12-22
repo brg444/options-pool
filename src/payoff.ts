@@ -1,7 +1,8 @@
 export const DUST_SATS = 330n;
 /** Smallest owed amount `settle` pays out. Still above dust after the largest fee share. */
 export const MIN_PAYOUT_SATS = 350n;
-export const MIN_MINT_SATS = 10_000n;
+export const MIN_MINT_SATS = 100_000n;
+export const MAX_SETTLE_FEE_SATS = 5_000n;
 export const MAX_SATS = 1_000_000_000n;
 export const MAX_PRICE_CENTS = 1_000_000_000n;
 

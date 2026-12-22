@@ -17,6 +17,10 @@ import { DUST_SATS } from "./payoff";
 import { CONFIRMATIONS } from "./timelock";
 
 export const STATE_PACKET_TYPE = 32;
+/** Pay-to-Anchor (P2A) fee-bumping output script (`OP_1 OP_PUSHBYTES_2 4e73`). */
+export const ANCHOR_SCRIPT = Uint8Array.from([0x51, 0x02, 0x4e, 0x73]);
+/** Standard non-dust value for a P2A anchor output. */
+export const ANCHOR_SATS = 240n;
 
 /** Input sequence without a relative timelock. */
 const NO_WAIT = 0xfffffffe;
@@ -49,6 +53,8 @@ export interface CovenantInputSpec {
 export class OnchainSpend {
     private funding?: FundingInput;
     private confirmedShard?: boolean;
+    private txVersion: 2 | 3 = 2;
+    private anchorEnabled = true;
     private readonly extraOutputs: TxOutput[] = [];
     private changeScript?: Uint8Array;
     private feeSats = 0n;
@@ -78,6 +84,18 @@ export class OnchainSpend {
      */
     requireConfirmedShard(required: boolean): this {
         this.confirmedShard = required;
+        return this;
+    }
+
+    /** Transaction version: 2 for regular spends, 3 (TRUC) for settlements. */
+    version(v: 2 | 3): this {
+        this.txVersion = v;
+        return this;
+    }
+
+    /** Include the 240-sat P2A anchor directly after base outputs (enabled by default). */
+    anchor(enabled = true): this {
+        this.anchorEnabled = enabled;
         return this;
     }
 
@@ -120,7 +138,10 @@ export class OnchainSpend {
         }
         if (inputs.length === 0) throw new Error("onchain spend requires a covenant input");
         const masked = this.funding !== undefined && fundingSig === undefined;
-        const outputs: TxOutput[] = [...this.baseOutputs, ...this.extraOutputs];
+        const anchorOutputs: TxOutput[] = this.anchorEnabled
+            ? [{ script: ANCHOR_SCRIPT, amount: ANCHOR_SATS }]
+            : [];
+        const outputs: TxOutput[] = [...this.baseOutputs, ...anchorOutputs, ...this.extraOutputs];
         const totalIn = inputs.reduce((sum, i) => sum + i.coin.value, 0n);
         const totalOut = outputs.reduce((sum, o) => sum + o.amount, 0n);
         const surplus = totalIn - totalOut - this.feeSats;
@@ -143,14 +164,15 @@ export class OnchainSpend {
         const own = new Set([
             ...inputs.map(({ contract }) => hex.encode(contract.pkScript)),
             ...this.reservedScripts.map((script) => hex.encode(script)),
+            ...(this.anchorEnabled ? [hex.encode(ANCHOR_SCRIPT)] : []),
         ]);
-        for (const { script } of outputs.slice(this.baseOutputs.length)) {
+        for (const { script } of outputs.slice(this.baseOutputs.length + anchorOutputs.length)) {
             if (own.has(hex.encode(script))) throw new Error("output pays a contract address");
         }
 
         const shards = this.covenantInputs.length;
         const shardWaits = (this.confirmedShard ?? this.funding !== undefined) || shards > 1;
-        const tx = new Transaction({ version: 2, allowUnknownOutputs: true });
+        const tx = new Transaction({ version: this.txVersion, allowUnknownOutputs: true });
         const emulatorEntries: { vin: number; script: Uint8Array; witness?: Uint8Array }[] = [];
 
         inputs.forEach(({ contract, fn: fnName, args, coin }, vin) => {

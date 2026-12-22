@@ -1,6 +1,15 @@
 export { FundingCoin, type FundingInput, OWNER_PACKET_TYPE } from "./funding";
-export { centsOf, type DiaPrint, fixingDigest, type QuorumSignature } from "./fixing";
 export {
+    centsOf,
+    type DiaPrint,
+    FALLBACK_DELAY_SECONDS,
+    fallbackFixingDigest,
+    fixingDigest,
+    type QuorumSignature,
+} from "./fixing";
+export {
+    ANCHOR_SATS,
+    ANCHOR_SCRIPT,
     encodeShardMintOutputs,
     OnchainSpend,
     type ShardCoin,
@@ -12,6 +21,7 @@ export {
     longPayoff,
     MAX_PRICE_CENTS,
     MAX_SATS,
+    MAX_SETTLE_FEE_SATS,
     MIN_MINT_SATS,
     MIN_PAYOUT_SATS,
     SeriesKind,

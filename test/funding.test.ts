@@ -104,7 +104,7 @@ describe("FundingCoin", () => {
         });
 
         it("lets a shard move again before its last move confirms", async () => {
-            const tx = refresh().build();
+            const tx = refresh().anchor(false).build();
             expect(tx.getInput(0).sequence).toBe(0xfffffffe);
             const [res] = await runOnchain(tx, contract, "refresh", NOW);
             expect(res?.error).toBeUndefined();
@@ -139,8 +139,9 @@ describe("FundingCoin", () => {
                 .build();
             await runOnchain(tx, contract, [], NOW);
             expect(tx.getInput(0).sequence).toBe(CONFIRMATIONS);
-            expect(tx.getOutput(0)).toMatchObject(seen!.getOutput(0));
-            expect(tx.getOutput(0).amount).toBe(19_500n);
+            expect(tx.getOutput(0).amount).toBe(240n);
+            expect(tx.getOutput(1)).toMatchObject(seen!.getOutput(1));
+            expect(tx.getOutput(1).amount).toBe(19_260n);
         });
     });
 
@@ -159,13 +160,13 @@ describe("FundingCoin", () => {
         });
 
         it("rejects an input from an ordinary wallet", async () => {
-            const tx = refresh().build();
+            const tx = refresh().anchor(false).build();
             tx.addInput(walletInput());
             await expectRefused(tx, "OP_VERIFY");
         });
 
         it("rejects a wallet input hidden behind a real deposit", async () => {
-            const tx = refresh().build();
+            const tx = refresh().anchor(false).build();
             const { txid, vout } = deposit(20_000n).coin;
             tx.addInput({ txid: hex.decode(txid), index: vout, sequence: CONFIRMATIONS });
             tx.addInput(walletInput());
@@ -189,7 +190,7 @@ describe("FundingCoin", () => {
                 const coins = [0, 1].map(() => mintShardCoin(contract.pkScript, 100_000n, state));
                 const [coin0, coin1] = [coins[0]!, coins[1]!];
                 const sig = schnorr.sign(shard.mergeDigest(coin0, coin1, "short"), BOB.secret);
-                const tx = shard.merge(coin0, coin1, state, "short", sig).build();
+                const tx = shard.merge(coin0, coin1, state, "short", sig).anchor(false).build();
                 const honest = await runOnchain(tx, contract, "merge", NOW);
                 expect(honest.every((res) => res.valid)).toBe(true);
                 tx.updateInput(vin, { sequence: 0xffffffff });
@@ -218,7 +219,7 @@ describe("FundingCoin", () => {
         });
 
         it("rejects transaction version 1, where the confirmation rule does not apply", async () => {
-            await expectRefused(asVersion1(refresh().build()), "OP_VERIFY");
+            await expectRefused(asVersion1(refresh().anchor(false).build()), "OP_VERIFY");
             const { coin, sign } = deposit(20_000n);
             const withdrawal = shard.funding
                 .withdraw(coin, sign)
@@ -231,7 +232,7 @@ describe("FundingCoin", () => {
         });
 
         it("rejects a deposit program under another witness version", async () => {
-            const tx = refresh().build();
+            const tx = refresh().anchor(false).build();
             const source = new Transaction({ version: 2, allowUnknownOutputs: true });
             source.addInput(walletInput());
             const program = shard.funding.contract.pkScript.slice(2);
@@ -331,7 +332,7 @@ describe("FundingCoin", () => {
             expect(() => shard.burn(coin, burnParams).change(locked).fee(500n).build()).toThrow(
                 "contract address",
             );
-            expect(() => shard.burn(coin, burnParams).to(locked, 9_500n).fee(500n).build()).toThrow(
+            expect(() => shard.burn(coin, burnParams).to(locked, 9_260n).fee(500n).build()).toThrow(
                 "contract address",
             );
             expect(() =>

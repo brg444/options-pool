@@ -27,6 +27,10 @@ contract OptionShard(
   // Smallest amount settle pays out. It stays above dust after the largest fee share, so a
   // settler cannot pick a fee that sweeps one side's payout to the other.
   const int MIN_PAYOUT = 350;
+  // Pay-to-Anchor (P2A) fee-bumping output directly after settlement payouts.
+  const int ANCHOR_SATS = 240;
+  // 24 hours after expiry before the 3-of-3 oracle fallback settlement opens.
+  const int FALLBACK_DELAY = 86400;
 
   // The operator signs an outpoint once and never again, so a signed spend that could still be
   // double-spent would lock the shard. Every input must therefore be a shard or a FundingCoin,
@@ -362,6 +366,60 @@ contract OptionShard(
     enforcePairPayouts(shardSpk, 1, longOutSats, longScript, shortOutSats, shortScript);
   }
 
+  // Shared payout, TRUC v3, and P2A anchor enforcement for both settle and settleFallback.
+  private function enforceSettlement(int st) {
+    int locked = tx.input.current.value;
+    require(locked >= SeriesPayoffs.MIN_MINT && locked <= SeriesPayoffs.Q_MAX, "shard bounds");
+    require(tx.version == 3, "settle v3");
+
+    bytes state = readState(0);
+    ScriptPubKey longScript = { version: 1, program: substr(state, 32, 32) };
+    ScriptPubKey shortScript = { version: 1, program: substr(state, 96, 32) };
+
+    int longOwed = SeriesPayoffs.longPayoff(kind, st, strikeCents, limitCents, locked);
+    int shortOwed = locked - longOwed;
+
+    int payouts = 1;
+    if (longOwed >= MIN_PAYOUT && shortOwed >= MIN_PAYOUT) {
+      payouts = 2;
+    }
+
+    // Self-paid: one input and only payouts + anchor + OP_RETURN, so what the payouts leave
+    // (miner fee + 240-sat anchor) is shared in proportion and bounded by maxSettleFeeSats and 5%.
+    // Sponsored: another input pays the anchor and fee and both sides receive their full amount.
+    int fee = 0;
+    if (tx.numInputs == 1) {
+      if (payouts == 2) {
+        fee = locked - tx.outputs[0].value - tx.outputs[1].value;
+      } else {
+        fee = locked - tx.outputs[0].value;
+      }
+      require(fee >= ANCHOR_SATS && fee <= maxSettleFeeSats && fee * 20 <= locked, "settle fee");
+      require(tx.numOutputs == payouts + 2, "no fee skim");
+    }
+    int longFee = fee * longOwed / locked;
+    int longMin = longOwed - longFee;
+    int shortMin = shortOwed - (fee - longFee);
+    int totalMin = locked - fee;
+
+    let out0 = tx.outputs[0].script;
+    int out0Val = tx.outputs[0].value;
+    if (payouts == 2) {
+      require(out0 == longScript && out0Val >= longMin, "long short");
+      require(tx.outputs[1].script == shortScript && tx.outputs[1].value >= shortMin, "short short");
+    }
+    if (longOwed < MIN_PAYOUT) {
+      require(out0 == shortScript && out0Val >= totalMin, "short short");
+    }
+    if (shortOwed < MIN_PAYOUT) {
+      require(out0 == longScript && out0Val >= totalMin, "long short");
+    }
+
+    let anchor = tx.outputs[payouts].script;
+    require(anchor.version == 1 && anchor.program == 0x4e73, "anchor script");
+    require(tx.outputs[payouts].value == ANCHOR_SATS, "anchor value");
+  }
+
   // Permissionless post-expiry settlement with DIA print + 2-of-3 oracle quorum.
   function settle(
     int price,
@@ -377,47 +435,28 @@ contract OptionShard(
   ) {
     require(this.activeInputIndex == 0, "shard is input 0");
     lockedInputs(1);
-    int locked = tx.input.current.value;
-    require(locked >= SeriesPayoffs.MIN_MINT && locked <= SeriesPayoffs.Q_MAX, "shard bounds");
-
-    bytes state = readState(0);
-    ScriptPubKey longScript = { version: 1, program: substr(state, 32, 32) };
-    ScriptPubKey shortScript = { version: 1, program: substr(state, 96, 32) };
-
     int st = verifyQuorumFixing(price, time, nonce, intentExpiry, diaKey, diaSig, idx1, sig1, idx2, sig2);
-    int longOwed = SeriesPayoffs.longPayoff(kind, st, strikeCents, limitCents, locked);
-    int shortOwed = locked - longOwed;
+    enforceSettlement(st);
+  }
 
-    // Self-paid: one input and only the payouts, so what the outputs leave can only go to miners.
-    // Both sides bear that fee in proportion, so a settler cannot keep the other side's share.
-    // Sponsored: another input pays the fee and both sides receive their full amount.
-    int fee = 0;
-    if (tx.numInputs == 1) {
-      fee = locked - tx.outputs[0].value - tx.outputs[1].value;
-      require(fee <= maxSettleFeeSats && fee * 20 <= locked, "settle fee");
-    }
-    int longFee = fee * longOwed / locked;
-    int longMin = longOwed - longFee;
-    int shortMin = shortOwed - (fee - longFee);
-    int totalMin = locked - fee;
-    int payouts = 1;
+  // Permissionless fallback settlement when no DIA price print exists.
+  // Open from expiry + 86400 and requires all three oracle signatures. The contract cannot know
+  // whether a DIA print exists: the 24 hours give the normal path time, and the oracles must sign
+  // a fallback fixing only when no DIA print exists.
+  function settleFallback(int priceCents, signature sig0, signature sig1, signature sig2) {
+    require(this.activeInputIndex == 0, "shard is input 0");
+    lockedInputs(1);
+    require(oracleB != oraclePk && oracleC != oraclePk && oracleB != oracleC, "distinct oracles");
+    require(expiry > 1800 && expiry % 300 == 0, "expiry");
+    require(checkTime(expiry + FALLBACK_DELAY), "before fallback");
 
-    let out0 = tx.outputs[0].script;
-    int out0Val = tx.outputs[0].value;
-    if (longOwed >= MIN_PAYOUT && shortOwed >= MIN_PAYOUT) {
-      require(out0 == longScript && out0Val >= longMin, "long short");
-      require(tx.outputs[1].script == shortScript && tx.outputs[1].value >= shortMin, "short short");
-      payouts = 2;
-    }
-    if (longOwed < MIN_PAYOUT) {
-      require(out0 == shortScript && out0Val >= totalMin, "short short");
-    }
-    if (shortOwed < MIN_PAYOUT) {
-      require(out0 == longScript && out0Val >= totalMin, "long short");
-    }
-    if (tx.numInputs == 1) {
-      require(tx.numOutputs == payouts + 1, "no fee skim");
-    }
+    bytes32 msg = sha256(
+      bytes("BTCUSD-FIX-FALLBACK") + int2bytes(expiry, 8) + int2bytes(priceCents, 8)
+    );
+    require(checkSigFromStack(sig0, oraclePk, msg), "oracle 0");
+    require(checkSigFromStack(sig1, oracleB, msg), "oracle 1");
+    require(checkSigFromStack(sig2, oracleC, msg), "oracle 2");
+    enforceSettlement(priceCents);
   }
 
   // CSV clock refresh on L1, signed by either owner, preserving exact script, value and owners.
