@@ -1,6 +1,6 @@
 # Overlay applied on top of ArkLabsHQ/arkade-regtest so Bitcoin Core runs with
 # mainnet standardness and relay policy (acceptnonstdtxn=0, 1 sat/vB relay floor,
-# no whitelistforcerelay) and a 3 sat/vB block template floor so low-fee spends stay
+# no whitelistforcerelay) and a 2 sat/vB block template floor so low-fee spends stay
 # unconfirmed in the mempool until CPFP-bumped via their 240-sat P2A anchor.
 services:
   bitcoin:
@@ -16,7 +16,7 @@ services:
         fallbackfee=0.0001
         minrelaytxfee=0.00001
         mintxfee=0.00001
-        blockmintxfee=0.00003
+        blockmintxfee=0.00002
         zmqpubrawblock=tcp://0.0.0.0:28332
         zmqpubrawtx=tcp://0.0.0.0:28333
         blockfilterindex=1

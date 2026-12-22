@@ -14,9 +14,12 @@ via `arkd` v0.9.29's `SubmitOnchainTx`. This code moves money: when it looks wro
 - **Custody boundary:** the operator (`arkd`) co-signs every normal spend, and the two backup
   guardians can move funds together after `emergencyDelaySeconds` (`>= boardingExitDelay`). Owners
   have no unilateral L1 exit of their own.
-- **Pinning:** shards are not immune to pinning — an owner can stack low-fee moves and delay the
-  other side (though not change the settlement payout). Every spend carries a 240-sat P2A anchor
-  by default so either owner can CPFP without the operator.
+- **Pinning & expiry lock:** shards are not immune to pinning before expiry — an owner can stack
+  low-fee moves and delay the other side (though not change the settlement payout). At or after
+  `expiry`, `transfer` (`fillSale`), `split`, `merge`, `netBurn`, and `refresh` are refused so a
+  losing owner cannot starve version-3 settlement or reset the guardian clock (`burn`, `settle`,
+  and `settleFallback` remain open). Every spend carries a 240-sat P2A anchor by default so either
+  owner can CPFP without the operator.
 - **Deadlines:** `fillSale`, `burn`, and `netBurn` deadlines limit when the operator signs
   (`OP_CHECKTIME`), not when Bitcoin confirms.
 - **Signed tx persistence:** `arkd` returns only a txid and never signs an outpoint twice. Apps

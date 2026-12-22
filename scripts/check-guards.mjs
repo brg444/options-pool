@@ -235,26 +235,38 @@ for (const f of files) {
 function runAsync(cmd, args, cwd, timeoutMs = 45_000) {
     return new Promise((resolvePromise) => {
         const child = spawn(cmd, args, { cwd, stdio: "pipe" });
+        let timedOut = false;
+        let output = "";
+        child.stdout?.on("data", (d) => {
+            output += d.toString();
+        });
+        child.stderr?.on("data", (d) => {
+            output += d.toString();
+        });
         const timer = setTimeout(() => {
+            timedOut = true;
             child.kill("SIGKILL");
-            resolvePromise(1);
+            resolvePromise({ code: 1, timedOut: true, output });
         }, timeoutMs);
         child.on("close", (code) => {
             clearTimeout(timer);
-            resolvePromise(code ?? 1);
+            if (!timedOut) resolvePromise({ code: code ?? 1, timedOut: false, output });
         });
     });
 }
 
-const concurrency = Math.min(4, Math.max(1, cpus().length - 1));
-const rootTmp = join(tmpdir(), `check-guards-${Date.now()}`);
-mkdirSync(rootTmp, { recursive: true });
+const VITEST_ARGS = [
+    "run",
+    "--pool=threads",
+    "--maxWorkers=1",
+    "--exclude",
+    "test/e2e",
+    "-t",
+    "^(?!.*1,000 random)",
+    "--bail=1",
+];
 
-const results = new Array(targets.length);
-let cursor = 0;
-
-async function worker(id) {
-    const work = join(rootTmp, `w${id}`);
+function setupWorkdir(work) {
     mkdirSync(work, { recursive: true });
     for (const entry of [
         "contracts",
@@ -268,6 +280,35 @@ async function worker(id) {
         cpSync(join(repo, entry), join(work, entry), { recursive: true });
     }
     execSync(`ln -s "${join(repo, "node_modules")}" "${join(work, "node_modules")}"`);
+}
+
+const concurrency = Math.min(4, Math.max(1, cpus().length - 1));
+const rootTmp = join(tmpdir(), `check-guards-${Date.now()}`);
+mkdirSync(rootTmp, { recursive: true });
+
+// Run the unchanged tests first so a broken baseline can never mask surviving guards.
+const baselineDir = join(rootTmp, "baseline");
+setupWorkdir(baselineDir);
+const baseline = await runAsync(
+    join(baselineDir, "node_modules/.bin/vitest"),
+    VITEST_ARGS,
+    baselineDir,
+    60_000,
+);
+if (baseline.timedOut || baseline.code !== 0) {
+    console.error(
+        `BASELINE FAILED (${baseline.timedOut ? "timeout" : `exit ${baseline.code}`}):\n${baseline.output}`,
+    );
+    rmSync(rootTmp, { recursive: true, force: true });
+    process.exit(1);
+}
+
+const results = new Array(targets.length);
+let cursor = 0;
+
+async function worker(id) {
+    const work = join(rootTmp, `w${id}`);
+    setupWorkdir(work);
 
     while (true) {
         const idx = cursor++;
@@ -282,34 +323,29 @@ async function worker(id) {
         lines[t.line - 1] = "";
         writeFileSync(fullPath, lines.join("\n"));
 
-        let compCode = await runAsync("node", ["scripts/compile.mjs"], work);
-        if (compCode !== 0 && NEUTRALIZE.has(t.text)) {
+        let comp = await runAsync("node", ["scripts/compile.mjs"], work);
+        if (!comp.timedOut && comp.code !== 0 && NEUTRALIZE.has(t.text)) {
             mode = "neutralized";
             lines[t.line - 1] = `${indent}${NEUTRALIZE.get(t.text)}`;
             writeFileSync(fullPath, lines.join("\n"));
-            compCode = await runAsync("node", ["scripts/compile.mjs"], work);
+            comp = await runAsync("node", ["scripts/compile.mjs"], work);
         }
 
         let status;
-        if (compCode !== 0) {
+        if (comp.timedOut) {
+            status = "TIMEOUT";
+        } else if (comp.code !== 0) {
             status = "nocompile";
         } else {
-            const fastCode = await runAsync(
+            const fast = await runAsync(
                 join(work, "node_modules/.bin/vitest"),
-                [
-                    "run",
-                    "--pool=threads",
-                    "--maxWorkers=1",
-                    "--exclude",
-                    "test/e2e",
-                    "-t",
-                    "^(?!.*1,000 random)",
-                    "--bail=1",
-                ],
+                VITEST_ARGS,
                 work,
                 45_000,
             );
-            if (fastCode !== 0) {
+            if (fast.timedOut) {
+                status = "TIMEOUT";
+            } else if (fast.code !== 0) {
                 status = mode === "deleted" ? "killed" : "killed(neutralized)";
             } else {
                 const key = `${t.base}:${t.fn}:${t.text}`;
@@ -318,7 +354,7 @@ async function worker(id) {
         }
         writeFileSync(fullPath, orig);
         results[idx] = { ...t, status };
-        if (status === "SURVIVED" || status === "nocompile") {
+        if (status === "SURVIVED" || status === "nocompile" || status === "TIMEOUT") {
             console.error(
                 `[${idx + 1}/${targets.length}] ${status} | ${t.base}:${t.line} | ${t.fn} | ${t.text}`,
             );
@@ -336,7 +372,7 @@ const counts = {};
 let failed = 0;
 for (const r of results) {
     counts[r.status] = (counts[r.status] ?? 0) + 1;
-    if (r.status === "SURVIVED" || r.status === "nocompile") {
+    if (r.status === "SURVIVED" || r.status === "nocompile" || r.status === "TIMEOUT") {
         failed++;
         console.error(`${r.status.padEnd(19)} | ${r.base}:${r.line} | ${r.fn} | ${r.text}`);
     } else if (r.status === "covered") {
