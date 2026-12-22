@@ -34,10 +34,14 @@ This specification documents the Bitcoin L1 sharded pooled options protocol buil
    - **Reorg caveat:** a Bitcoin reorganization deeper than 2 blocks can still invalidate a
      confirmed mint or deposit ancestor, locking affected outpoints until guardian recovery.
 
-3. **Mempool pinning & P2A fee bumping:**
-   - **Shards are not immune to pinning.** An owner can stack low-fee `refresh`/`transfer` moves
-     (up to Bitcoin Core's 25-ancestor/descendant limit) to delay the other side. Delaying
-     settlement cannot change the DIA fixing price or payout split, though it can delay liquidity.
+3. **Mempool pinning, post-expiry move lock, & P2A fee bumping:**
+   - **Shards are not immune to pinning before expiry.** An owner can stack low-fee
+     `refresh`/`transfer` moves (up to Bitcoin Core's 25-ancestor/descendant limit) before `expiry`
+     to delay the other side. At or after `expiry`, `transfer` (`fillSale`), `split`, `merge`,
+     `netBurn`, and `refresh` are all refused (`!checkTime(expiry)`) so the losing side cannot keep
+     moving an expired shard to starve version-3 settlement or reset the guardian CSV clock. Only
+     collaborative `burn`, `settle`, `settleFallback`, and guardian `emergencySweep` remain open
+     after `expiry`.
    - Every SDK spend includes a **240-sat Pay-to-Anchor (P2A) output** (`51024e73`) by default so
      either owner can CPFP-bump a stuck transaction without the operator. Settlements enforce
      `tx.version == 3` (TRUC) and the exact 240-sat P2A anchor at `outputs[payouts]` in the

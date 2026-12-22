@@ -26,6 +26,7 @@ import {
 } from "./helpers";
 
 const [{ expiry, print }] = DIA_PRINTS;
+const BEFORE_EXPIRY = expiry - 60n;
 const DEADLINE = expiry + 3_600n;
 const SETTLE_AT = expiry + 60n;
 const ALICE = keyPair(2);
@@ -140,7 +141,7 @@ describe("hardening", () => {
                     shortSig: mmSig,
                 })
                 .fee(1_760n);
-            await failsOn(hijack, "netBurn", expiry, "OP_CHECKSIGFROMSTACK");
+            await failsOn(hijack, "netBurn", BEFORE_EXPIRY, "OP_CHECKSIGFROMSTACK");
         });
 
         it("L3: rejects burn signatures from different negotiation rounds", async () => {
@@ -215,14 +216,24 @@ describe("hardening", () => {
             };
 
             it(`rejects a ${fn} from its deadline on`, async () => {
-                const early = await runOnchain(close(expiry), contract, fn, expiry - 1n);
+                const early = await runOnchain(
+                    close(BEFORE_EXPIRY),
+                    contract,
+                    fn,
+                    BEFORE_EXPIRY - 1n,
+                );
                 expect(early.every((r) => r.valid)).toBe(true);
-                await failsOn(close(expiry), fn, expiry, "OP_VERIFY");
+                await failsOn(close(BEFORE_EXPIRY), fn, BEFORE_EXPIRY, "OP_VERIFY");
                 expect(() => close(0n)).toThrow("deadline");
             });
 
             it(`rejects a ${fn} whose deadline was moved after signing`, async () => {
-                await failsOn(close(expiry, DEADLINE), fn, expiry, "OP_CHECKSIGFROMSTACK");
+                await failsOn(
+                    close(BEFORE_EXPIRY, DEADLINE),
+                    fn,
+                    BEFORE_EXPIRY - 1n,
+                    "OP_CHECKSIGFROMSTACK",
+                );
             });
         }
 
@@ -274,7 +285,7 @@ describe("hardening", () => {
                         shortSig: sign(digest, forged === "short" ? ATTACKER : MM),
                     })
                     .fee(1_760n);
-                await failsOn(spend, "netBurn", expiry, "OP_CHECKSIGFROMSTACK");
+                await failsOn(spend, "netBurn", BEFORE_EXPIRY, "OP_CHECKSIGFROMSTACK");
             });
         }
 
@@ -295,7 +306,7 @@ describe("hardening", () => {
                     [statePacket(state)],
                 ),
             );
-            await failsOn(spend, "split", expiry, "OP_VERIFY");
+            await failsOn(spend, "split", BEFORE_EXPIRY, "OP_VERIFY");
         });
 
         it("H4: rejects a one-input settlement that pays the settler", async () => {
@@ -327,7 +338,7 @@ describe("hardening", () => {
                     [statePacket(state)],
                 ),
             );
-            await failsOn(spend, "split", expiry, "OP_VERIFY");
+            await failsOn(spend, "split", BEFORE_EXPIRY, "OP_VERIFY");
         });
 
         for (const [settler, victim] of [
@@ -387,7 +398,7 @@ describe("hardening", () => {
             const coin = mint();
             const sig = sign(shard.refreshDigest(coin, "long"), ATTACKER);
             const spend = paid(shard.refresh(coin, state, "long", sig));
-            await failsOn(spend, "refresh", expiry, "OP_CHECKSIGFROMSTACK");
+            await failsOn(spend, "refresh", BEFORE_EXPIRY, "OP_CHECKSIGFROMSTACK");
         });
 
         it("M1: rejects raising a shard's value", async () => {
@@ -404,7 +415,7 @@ describe("hardening", () => {
                     [statePacket(state)],
                 ),
             );
-            await failsOn(spend, "refresh", expiry, "OP_NUMEQUALVERIFY");
+            await failsOn(spend, "refresh", BEFORE_EXPIRY, "OP_NUMEQUALVERIFY");
         });
 
         it("L1: rejects minting to the shard's own program", () => {
@@ -427,14 +438,14 @@ describe("hardening", () => {
                     ownerSig,
                 }),
             );
-            await failsOn(spend, "transfer", expiry, "OP_VERIFY");
+            await failsOn(spend, "transfer", BEFORE_EXPIRY, "OP_VERIFY");
         });
 
         it("C1: rejects a merge signed by a stranger", async () => {
             const [coin0, coin1] = [mint(), mint()];
             const sig = sign(shard.mergeDigest(coin0, coin1, "long"), ATTACKER);
             const spend = paid(shard.merge(coin0, coin1, state, "long", sig));
-            await failsOn(spend, "merge", expiry, "OP_CHECKSIGFROMSTACK");
+            await failsOn(spend, "merge", BEFORE_EXPIRY, "OP_CHECKSIGFROMSTACK");
         });
 
         it("M1: rejects raising the value of a transferred, merged or netBurned shard", async () => {
@@ -442,10 +453,10 @@ describe("hardening", () => {
                 const { covenantInputs, baseOutputs, extraPackets } = spend;
                 const [first, ...rest] = baseOutputs;
                 const outputs = [{ ...first!, amount: first!.amount + 1n }, ...rest];
-                const honest = await runOnchain(paid(spend), contract, fn, expiry);
+                const honest = await runOnchain(paid(spend), contract, fn, BEFORE_EXPIRY);
                 expect(honest.every((r) => r.valid)).toBe(true);
                 const bad = new OnchainSpend(client, covenantInputs, outputs, extraPackets);
-                await failsOn(paid(bad), fn, expiry, opcode);
+                await failsOn(paid(bad), fn, BEFORE_EXPIRY, opcode);
             };
             const [coin0, coin1] = [mint(), mint()];
             const { publicKey: newPk } = MM;
@@ -493,7 +504,7 @@ describe("hardening", () => {
                     [{ script: contract.pkScript, amount }],
                     [statePacket(state)],
                 );
-                await failsOn(paid(spend), fn, expiry, "OP_VERIFY");
+                await failsOn(paid(spend), fn, BEFORE_EXPIRY, "OP_VERIFY");
             });
         }
     });

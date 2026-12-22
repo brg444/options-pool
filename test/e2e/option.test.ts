@@ -7,13 +7,15 @@ import {
     Transaction,
     UnknownPacket,
 } from "@arkade-os/sdk";
-import { schnorr } from "@noble/curves/secp256k1.js";
+import { schnorr, secp256k1 } from "@noble/curves/secp256k1.js";
 import { base64, hex } from "@scure/base";
 import { p2tr, RawTx } from "@scure/btc-signer";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
     ANCHOR_SATS,
     ANCHOR_SCRIPT,
+    centsOf,
+    type DiaPrint,
     decodeShardState,
     encodeShardMintOutputs,
     encodeShardState,
@@ -21,6 +23,7 @@ import {
     fallbackFixingDigest,
     FundingCoin,
     type FundingInput,
+    fixingDigest,
     OnchainSpend,
     OptionShard,
     p2trScript,
@@ -40,16 +43,27 @@ const BITCOIN_AUTH = `Basic ${Buffer.from(
     `${process.env.BITCOIN_RPC_USER ?? "admin1"}:${process.env.BITCOIN_RPC_PASS ?? "123"}`,
 ).toString("base64")}`;
 
+const DIA_RPC = "https://rpc.diadata.org/";
+const DIA_REGISTRY = "0x5612599CF48032d7428399d5Fcb99eDcc75c06A7";
+const DIA_SIGNERS = [
+    "6f8b0911b1c77de54e113e326ed4bac69da5c51c",
+    "10e34723aa722c7a9860f5ec6446f22252db168a",
+];
+const LATEST_BTC_USD_PRINT = [
+    "0x00d19e19",
+    abiWord(64n),
+    abiWord(128n),
+    abiString("OracleUpdate"),
+    abiString("BTC/USD"),
+].join("");
+
 const REGTEST_NET = { bech32: "bcrt", pubKeyHash: 0x6f, scriptHash: 0xc4, wif: 0xef };
 
 interface KeyPair {
     secret: Uint8Array;
     publicKey: Uint8Array;
-    /** Key-path P2TR output script for wallet UTXOs (tweaked internal key). */
     walletScript: Uint8Array;
-    /** Bech32m bcrt1p... address for `walletScript`. */
     walletAddress: string;
-    /** Raw x-only P2TR script (`5120 || publicKey`) for shard payouts. */
     payoutScript: Uint8Array;
 }
 
@@ -113,7 +127,72 @@ async function sleep(ms: number): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function btcRpc<T>(method: string, params: unknown[] = []): Promise<T> {
+async function sleepUntil(unixSeconds: bigint): Promise<void> {
+    const waitMs = Number(unixSeconds - nowSec()) * 1000 + 2_000;
+    if (waitMs > 0) await sleep(waitMs);
+}
+
+function abiWord(value: bigint): string {
+    return value.toString(16).padStart(64, "0");
+}
+
+function abiString(text: string): string {
+    return (
+        abiWord(BigInt(text.length)) + hex.encode(new TextEncoder().encode(text)).padEnd(64, "0")
+    );
+}
+
+function lowS(r: bigint, s: bigint): Uint8Array {
+    const order = secp256k1.Point.Fn.ORDER;
+    return new secp256k1.Signature(r, s > order / 2n ? order - s : s).toBytes("compact");
+}
+
+async function latestDiaPrint(): Promise<DiaPrint | undefined> {
+    const response = await fetch(DIA_RPC, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "eth_call",
+            params: [{ to: DIA_REGISTRY, data: LATEST_BTC_USD_PRINT }, "latest"],
+        }),
+    });
+    const { result } = (await response.json()) as { result: string };
+    const words = result.slice(2).match(/.{64}/g) ?? [];
+    const word = (index: number) => BigInt(`0x${words[index]}`);
+    const signatureAt = 2 + Number(word(10)) / 32;
+    const key = DIA_SIGNERS.indexOf(words[11].slice(24));
+    if (key !== 0 && key !== 1) return undefined;
+    return {
+        price: word(7),
+        time: word(8),
+        nonce: word(4),
+        intentExpiry: word(5),
+        key,
+        signature: lowS(word(signatureAt), word(signatureAt + 1)),
+    };
+}
+
+async function diaPrint(from: bigint, to: bigint): Promise<DiaPrint> {
+    let lastError: unknown;
+    while (nowSec() <= to + 20n) {
+        const print = await latestDiaPrint().catch((error) => {
+            lastError = error;
+            return undefined;
+        });
+        if (print && print.time >= from && print.time <= to) return print;
+        await sleep(2_000);
+    }
+    throw new Error(`no BTC/USD print from a pinned DIA key between ${from} and ${to}`, {
+        cause: lastError,
+    });
+}
+
+async function btcRpc<T>(
+    method: string,
+    params: unknown[] | Record<string, unknown> = [],
+): Promise<T> {
     const res = await fetch(BITCOIN_RPC, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: BITCOIN_AUTH },
@@ -231,14 +310,26 @@ function readShardStateFromTx(tx: RawTxInfo): ShardState {
     return decodeShardState(packet.serialize());
 }
 
+/**
+ * Fund a wallet P2TR UTXO at an explicit 10 sat/vB fee rate so it always clears `blockmintxfee`
+ * and confirms on `mine(1)` regardless of regtest fee-estimation history.
+ */
 async function fundWalletUtxo(who: KeyPair, sats: bigint, confirm = true): Promise<ShardCoin> {
     const btc = (Number(sats) / 1e8).toFixed(8);
-    const txid = await btcRpc<string>("sendtoaddress", [who.walletAddress, btc]);
+    const txid = await btcRpc<string>("sendtoaddress", {
+        address: who.walletAddress,
+        amount: btc,
+        fee_rate: 10,
+    });
     const raw = await getRawTx(txid);
     const want = hex.encode(who.walletScript);
     const vout = raw.vout.findIndex((o) => o.scriptPubKey.hex === want);
     if (vout < 0) throw new Error("funded output not found");
-    if (confirm) await mine(1);
+    if (confirm) {
+        await mine(1);
+        const confirmed = await getRawTx(txid);
+        expect(confirmed.confirmations ?? 0).toBeGreaterThanOrEqual(1);
+    }
     return { txid, vout, value: btcToSats(raw.vout[vout].value) };
 }
 
@@ -271,7 +362,6 @@ async function spendWalletUtxo(
     return btcRpc<string>("sendrawtransaction", [hex.encode(tx.extract())]);
 }
 
-/** Mint a shard UTXO from a fresh wallet UTXO; returns both the shard coin and its parent wallet UTXO. */
 async function mintShard(
     shard: OptionShard,
     funder: KeyPair,
@@ -293,7 +383,6 @@ async function mintShard(
     return { coin: { txid, vout: 0, value: collateralSats }, walletUtxo };
 }
 
-/** Fund a `FundingCoin` deposit from a fresh wallet UTXO. */
 async function fundDeposit(
     funding: FundingCoin,
     owner: KeyPair,
@@ -316,7 +405,6 @@ async function fundDeposit(
     return { input, walletUtxo };
 }
 
-/** Broadcast a higher-fee conflicting L1 spend of `walletUtxo` to RBF-replace an unconfirmed tx. */
 async function rbfDoubleSpend(
     who: KeyPair,
     walletUtxo: ShardCoin,
@@ -329,14 +417,19 @@ async function rbfDoubleSpend(
 
 /**
  * Build and broadcast a CPFP child spending `parentTxid`'s 240-sat P2A anchor (`51024e73`)
- * alongside an owner wallet UTXO — directly to Bitcoin Core with ZERO operator involvement.
+ * alongside a **pre-confirmed** owner wallet UTXO — directly to Bitcoin Core with ZERO operator
+ * involvement. Requiring `feeUtxo` to be confirmed avoids TRUC v3 spending an unconfirmed v2 parent.
  */
 async function cpfpViaP2A(
     owner: KeyPair,
     parentTxid: string,
+    feeUtxo: ShardCoin,
     version: 2 | 3,
     cpfpFeeSats: bigint,
 ): Promise<string> {
+    const feeParent = await getRawTx(feeUtxo.txid);
+    expect(feeParent.confirmations ?? 0).toBeGreaterThanOrEqual(1);
+
     const parent = await getRawTx(parentTxid);
     const anchorHex = hex.encode(ANCHOR_SCRIPT);
     const anchorVout = parent.vout.findIndex(
@@ -344,16 +437,13 @@ async function cpfpViaP2A(
     );
     if (anchorVout < 0) throw new Error(`tx ${parentTxid} has no 240-sat P2A anchor`);
 
-    const feeUtxo = await fundWalletUtxo(owner, cpfpFeeSats + 50_000n, true);
     const tx = new Transaction({ version, allowUnknownOutputs: true });
-    // Input 0: P2A anyone-can-spend witness v1 output (empty witness stack in serialized raw tx).
     tx.addInput({
         txid: hex.decode(parentTxid),
         index: anchorVout,
         sequence: 0xfffffffe,
         witnessUtxo: { script: ANCHOR_SCRIPT, amount: ANCHOR_SATS },
     });
-    // Input 1: owner's confirmed key-path P2TR UTXO paying the package fee.
     tx.addInput({
         txid: hex.decode(feeUtxo.txid),
         index: feeUtxo.vout,
@@ -399,44 +489,47 @@ async function submitRawPsbt(client: arkade.Arkade, tx: Transaction): Promise<st
     return provider.cosignOnchainTx(base64.encode(tx.toPSBT()));
 }
 
-function makeTerms(
-    oracles: readonly [KeyPair, KeyPair, KeyPair],
-    guardians: readonly [KeyPair, KeyPair],
-): ShardTerms {
-    // Past expiry (>24h ago, aligned to 5-min grid) so settleFallback is open deterministically
-    // without waiting on an external oracle feed, while still exercising the full v3 P2A payout path.
-    const expiry = ((nowSec() - FALLBACK_DELAY_SECONDS - 600n) / 300n) * 300n;
-    return {
-        kind: SeriesKind.Call,
-        strikeCents: 10_000_000n, // $100,000
-        limitCents: 15_000_000n, // $150,000 cap
-        expiry,
-        oraclePks: [oracles[0].publicKey, oracles[1].publicKey, oracles[2].publicKey],
-        backupPks: [guardians[0].publicKey, guardians[1].publicKey],
-        maxSettleFeeSats: 5_000n,
-        emergencyDelaySeconds: 1_024n,
-    };
+async function expectRejectsWith(promise: Promise<unknown>, reason: RegExp): Promise<void> {
+    let err: unknown;
+    try {
+        await promise;
+    } catch (caught) {
+        err = caught;
+    }
+    if (!err) throw new Error(`expected rejection matching ${reason}, but promise resolved`);
+    const msg = err instanceof Error ? err.message : String(err);
+    expect(msg).toMatch(reason);
 }
 
 describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", () => {
     let client: arkade.Arkade;
     let oracles: readonly [KeyPair, KeyPair, KeyPair];
     let guardians: readonly [KeyPair, KeyPair];
-    let terms: ShardTerms;
-    let shard: OptionShard;
+    /** Open series whose expiry is the next 5-min DIA boundary >= 150s ahead. */
+    let liveTerms: ShardTerms;
+    let liveShard: OptionShard;
     let funding: FundingCoin;
+    /** Open series far in the future (1h) for freeze/control/chain tests so they never race expiry. */
+    let openTerms: ShardTerms;
+    let openShard: OptionShard;
+    /** Past series (>24h ago) for testing `settleFallback()`. */
+    let fallbackTerms: ShardTerms;
+    let fallbackShard: OptionShard;
+
+    /** Shared survivor from Test 1 to settle in Test 6 once `liveTerms.expiry` arrives. */
+    let lifecycleSurvivor: { coin: ShardCoin; state: ShardState; eve: KeyPair; bob: KeyPair };
 
     beforeAll(async () => {
         const infoRes = await fetch(`${ARKD}/v1/info`);
         expect(infoRes.ok).toBe(true);
-        const info = (await infoRes.json()) as { version?: string; boardingExitDelay?: string };
+        const info = (await infoRes.json()) as { version?: string };
         expect(info.version).toContain("0.9.29");
 
         // Confirm Bitcoin Core enforces mainnet standardness and relay rules.
         const mempoolInfo = await btcRpc<{ minrelaytxfee: number }>("getmempoolinfo");
         expect(mempoolInfo.minrelaytxfee).toBeGreaterThanOrEqual(0.00001);
 
-        // Probe acceptnonstdtxn=0: a dust P2TR output (100 sats) must be rejected by testmempoolaccept.
+        // Probe acceptnonstdtxn=0: a dust P2TR output (100 sats) must be rejected.
         const probeOwner = makeKey();
         const probeUtxo = await fundWalletUtxo(probeOwner, 20_000n, true);
         const dustTx = new Transaction({ version: 2, allowUnknownOutputs: true });
@@ -464,12 +557,39 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
         });
         oracles = [makeKey(), makeKey(), makeKey()] as const;
         guardians = [makeKey(), makeKey()] as const;
-        terms = makeTerms(oracles, guardians);
-        shard = await OptionShard.create(client, terms);
-        funding = await FundingCoin.create(client, terms);
+
+        // Fetch live BTC/USD price so our Call strike (80% of spot) settles cleanly ITM with 2 payouts.
+        const initialPrint = await diaPrint(nowSec() - 120n, nowSec() + 60n);
+        const spotCents = centsOf(initialPrint.price);
+        const strikeCents = (spotCents * 8n) / 10n;
+
+        const base = {
+            kind: SeriesKind.Call,
+            strikeCents,
+            limitCents: 0n,
+            oraclePks: [oracles[0].publicKey, oracles[1].publicKey, oracles[2].publicKey] as const,
+            backupPks: [guardians[0].publicKey, guardians[1].publicKey] as const,
+            maxSettleFeeSats: 5_000n,
+            emergencyDelaySeconds: 1_024n,
+        };
+
+        // `liveTerms` expires at the next 5-min DIA boundary >= 150s ahead: open during Test 1,
+        // then settles with a live DIA print after Tests 2-5 finish.
+        const liveExpiry = ((nowSec() + 150n) / 300n + 1n) * 300n;
+        liveTerms = { ...base, expiry: liveExpiry };
+        openTerms = { ...base, expiry: ((nowSec() + 3_600n) / 300n + 1n) * 300n };
+        fallbackTerms = {
+            ...base,
+            expiry: ((nowSec() - FALLBACK_DELAY_SECONDS - 600n) / 300n) * 300n,
+        };
+
+        liveShard = await OptionShard.create(client, liveTerms);
+        openShard = await OptionShard.create(client, openTerms);
+        fallbackShard = await OptionShard.create(client, fallbackTerms);
+        funding = await FundingCoin.create(client, openTerms);
     }, 120_000);
 
-    it("1. runs a shard's whole life from mint through transfer, fillSale, split, merge, netBurn, to settlement of the netBurn survivor", {
+    it("1. runs an open shard's moves from mint through transfer, fillSale, split, merge, and netBurn (plus deposit withdrawal)", {
         timeout: 300_000,
     }, async () => {
         const alice = makeKey();
@@ -478,24 +598,24 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
         const dave = makeKey();
         const eve = makeKey();
         const funder = makeKey();
-        const dl = nowSec() + 3_600n;
+        const dl = liveTerms.expiry + 3_600n;
 
-        // 1a. Mint 300,000-sat shard (Alice, Bob) and confirm 2 blocks.
+        // 1a. Mint 300,000-sat shard (Alice, Bob) on the open live series.
         const stateAB = makeState(alice, bob);
-        const { coin: minted } = await mintShard(shard, funder, 300_000n, stateAB);
+        const { coin: minted } = await mintShard(liveShard, funder, 300_000n, stateAB);
         const mintTx = await getRawTx(minted.txid);
         expect(btcToSats(mintTx.vout[0].value)).toBe(300_000n);
         expect(stateEquals(readShardStateFromTx(mintTx), stateAB)).toBe(true);
 
         // 1b. Transfer Long from Alice to Carol.
         const { input: depTransfer } = await fundDeposit(funding, carol, 30_000n);
-        const txTransferId = await shard
+        const txTransferId = await liveShard
             .transfer(minted, stateAB, {
                 side: "long",
                 newPk: carol.publicKey,
                 newProgram: carol.publicKey,
                 ownerSig: sign(
-                    shard.transferDigest(minted, "long", carol.publicKey, carol.publicKey),
+                    liveShard.transferDigest(minted, "long", carol.publicKey, carol.publicKey),
                     alice,
                 ),
             })
@@ -518,7 +638,7 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
         const coinCB: ShardCoin = { txid: txTransferId, vout: 0, value: 300_000n };
         const salePrice = 40_000n;
         const { input: depBuy } = await fundDeposit(funding, dave, 60_000n);
-        const txSaleId = await shard
+        const txSaleId = await liveShard
             .fillSale(coinCB, stateCB, {
                 side: "long",
                 buyerPk: dave.publicKey,
@@ -527,7 +647,7 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
                 sellerScript: carol.payoutScript,
                 deadline: dl,
                 sellerSig: sign(
-                    shard.sellDigest(coinCB, "long", salePrice, carol.payoutScript, dl),
+                    liveShard.sellDigest(coinCB, "long", salePrice, carol.payoutScript, dl),
                     carol,
                 ),
             })
@@ -549,11 +669,11 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
         // 1d. Split 300,000 -> 150,000 + 150,000.
         const coinDB: ShardCoin = { txid: txSaleId, vout: 0, value: 300_000n };
         const { input: depSplit } = await fundDeposit(funding, dave, 30_000n);
-        const txSplitId = await shard
+        const txSplitId = await liveShard
             .split(coinDB, stateDB, {
                 side: "long",
                 splitSats: 150_000n,
-                ownerSig: sign(shard.splitDigest(coinDB, "long", 150_000n), dave),
+                ownerSig: sign(liveShard.splitDigest(coinDB, "long", 150_000n), dave),
             })
             .fund(depSplit)
             .change(dave.payoutScript)
@@ -570,13 +690,13 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
         const half0: ShardCoin = { txid: txSplitId, vout: 0, value: 150_000n };
         const half1: ShardCoin = { txid: txSplitId, vout: 1, value: 150_000n };
         const { input: depMerge } = await fundDeposit(funding, dave, 30_000n);
-        const txMergeId = await shard
+        const txMergeId = await liveShard
             .merge(
                 half0,
                 half1,
                 stateDB,
                 "long",
-                sign(shard.mergeDigest(half0, half1, "long"), dave),
+                sign(liveShard.mergeDigest(half0, half1, "long"), dave),
             )
             .fund(depMerge)
             .change(dave.payoutScript)
@@ -588,14 +708,12 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
         expect(btcToSats(txMerge.vout[0].value)).toBe(300_000n);
         expect(stateEquals(readShardStateFromTx(txMerge), stateDB)).toBe(true);
 
-        // 1f. Cross-counterparty `netBurn`: Dave is Long on Shard 0 (Dave, Bob) and Short on
-        // Shard 1 (Eve, Dave). Dave releases his 300,000 sats and leaves survivor (Eve, Bob)
-        // without Eve or Bob signing.
+        // 1f. Cross-counterparty `netBurn`: Dave releases 300k and leaves survivor (Eve, Bob).
         const coinA: ShardCoin = { txid: txMergeId, vout: 0, value: 300_000n };
         const stateED = makeState(eve, dave);
-        const { coin: coinB } = await mintShard(shard, funder, 300_000n, stateED);
-        const netBurnRelease = 289_760n; // 300,000 - 240 anchor - 10,000 miner fee
-        const nbDigest = shard.netBurnDigest(
+        const { coin: coinB } = await mintShard(liveShard, funder, 300_000n, stateED);
+        const netBurnRelease = 289_760n;
+        const nbDigest = liveShard.netBurnDigest(
             coinA,
             coinB,
             netBurnRelease,
@@ -604,7 +722,7 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
             dave.payoutScript,
             dl,
         );
-        const txNetBurnId = await shard
+        const txNetBurnId = await liveShard
             .netBurn(coinA, stateDB, coinB, stateED, {
                 longOutSats: netBurnRelease,
                 longScript: dave.payoutScript,
@@ -624,36 +742,14 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
         expect(stateEquals(readShardStateFromTx(txNetBurn), stateEB)).toBe(true);
         expect(outputValueForScript(txNetBurn, dave.payoutScript)).toBe(netBurnRelease);
 
-        // 1g. Settle the `netBurn` survivor (Eve, Bob) at $120,000 (ITM call) via v3 TRUC + P2A.
-        const survivor: ShardCoin = { txid: txNetBurnId, vout: 0, value: 300_000n };
-        const fixPriceCents = 12_000_000n;
-        const settleFee = 4_500n; // includes 240-sat P2A anchor + 4,260 miner fee (~3.55 sat/vB)
-        const fbDigest = fallbackFixingDigest(terms.expiry, fixPriceCents);
-        const txSettleId = await shard
-            .settleFallback(
-                survivor,
-                stateEB,
-                fixPriceCents,
-                [
-                    sign(fbDigest, oracles[0]),
-                    sign(fbDigest, oracles[1]),
-                    sign(fbDigest, oracles[2]),
-                ],
-                settleFee,
-            )
-            .send();
-        await mine(1);
-        await waitForEsploraTx(txSettleId, 1);
-        const txSettle = await getRawTx(txSettleId);
-        const expected = settlePayouts(terms, fixPriceCents, 300_000n, settleFee);
-        expect(txSettle.version).toBe(3);
-        expect(txSettle.confirmations).toBeGreaterThanOrEqual(1);
-        expect(outputValueForScript(txSettle, eve.payoutScript)).toBe(expected.longSats);
-        expect(outputValueForScript(txSettle, bob.payoutScript)).toBe(expected.shortSats);
-        expect(outputValueForScript(txSettle, ANCHOR_SCRIPT)).toBe(ANCHOR_SATS);
-        expect(expected.longSats + expected.shortSats + settleFee).toBe(300_000n);
+        lifecycleSurvivor = {
+            coin: { txid: txNetBurnId, vout: 0, value: 300_000n },
+            state: stateEB,
+            eve,
+            bob,
+        };
 
-        // Bonus: verify FundingCoin.withdraw() returns an unused 2-conf deposit on L1.
+        // Verify FundingCoin.withdraw() returns an unused 2-conf deposit on L1.
         const { input: unusedDep } = await fundDeposit(funding, alice, 20_000n);
         const txWithdrawId = await funding
             .withdraw(unusedDep.coin, unusedDep.sign)
@@ -667,7 +763,7 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
         );
     });
 
-    it("2. refuses all five freeze attempts (F1-F5) under real L1 RBF double-spends, and each shard still spends honestly", {
+    it("2. refuses all five freeze attempts (F1-F5) with expected reasons under real L1 RBF double-spends, and each shard still spends honestly", {
         timeout: 300_000,
     }, async () => {
         const alice = makeKey();
@@ -677,8 +773,8 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
 
         const honestRefresh = async (coin: ShardCoin) => {
             const { input: dep } = await fundDeposit(funding, alice, 30_000n);
-            const txid = await shard
-                .refresh(coin, state, "long", sign(shard.refreshDigest(coin, "long"), alice))
+            const txid = await openShard
+                .refresh(coin, state, "long", sign(openShard.refreshDigest(coin, "long"), alice))
                 .fund(dep)
                 .change(alice.payoutScript)
                 .fee(8_000n)
@@ -692,11 +788,11 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
 
         // F1: ordinary RBF wallet input attached to refresh -> refused by lockedInputs().
         {
-            const { coin } = await mintShard(shard, funder, 100_000n, state);
+            const { coin } = await mintShard(openShard, funder, 100_000n, state);
             const attacker = makeKey();
             const walletIn = await fundWalletUtxo(attacker, 20_000n, true);
-            const psbt = shard
-                .refresh(coin, state, "short", sign(shard.refreshDigest(coin, "short"), bob))
+            const psbt = openShard
+                .refresh(coin, state, "short", sign(openShard.refreshDigest(coin, "short"), bob))
                 .anchor(false)
                 .build();
             psbt.addInput({
@@ -708,118 +804,134 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
             });
             psbt.addOutput({ script: attacker.walletScript, amount: walletIn.value - 2_000n });
             psbt.signIdx(attacker.secret, 1);
-            await expect(submitRawPsbt(client, psbt)).rejects.toThrow();
+            await expectRejectsWith(
+                submitRawPsbt(client, psbt),
+                /INVALID_ARK_PSBT.*OP_VERIFY failed/,
+            );
             await rbfDoubleSpend(attacker, walletIn);
             await honestRefresh(coin);
         }
 
-        // F2: unconfirmed FundingCoin deposit, RBF double-spent on L1 -> refused by BIP-68.
+        // F2: unconfirmed FundingCoin deposit, RBF double-spent on L1 -> broadcast fails BIP-68.
         {
-            const { coin } = await mintShard(shard, funder, 100_000n, state);
+            const { coin } = await mintShard(openShard, funder, 100_000n, state);
             const { input: unconfDep, walletUtxo } = await fundDeposit(funding, bob, 25_000n, {
                 confirmBlocks: 0,
                 feeSats: 1_000n,
             });
             expect(await getMempoolEntry(unconfDep.coin.txid)).toBeDefined();
-            await expect(
-                shard
-                    .refresh(coin, state, "short", sign(shard.refreshDigest(coin, "short"), bob))
+            await expectRejectsWith(
+                openShard
+                    .refresh(
+                        coin,
+                        state,
+                        "short",
+                        sign(openShard.refreshDigest(coin, "short"), bob),
+                    )
                     .fund(unconfDep)
                     .change(bob.payoutScript)
-                    .fee(4_000n)
+                    .fee(8_000n)
                     .send(),
-            ).rejects.toThrow();
-            // Real L1 RBF replaces the unconfirmed deposit tx permanently.
+                /INTERNAL_ERROR/,
+            );
             await rbfDoubleSpend(bob, walletUtxo);
             expect(await getMempoolEntry(unconfDep.coin.txid)).toBeUndefined();
             await honestRefresh(coin);
         }
 
-        // F3: unconfirmed decoy shard merged in, RBF double-spent on L1 -> refused by BIP-68.
+        // F3: unconfirmed decoy shard merged in, RBF double-spent on L1 -> broadcast fails BIP-68.
         {
-            const { coin } = await mintShard(shard, funder, 100_000n, state);
+            const { coin } = await mintShard(openShard, funder, 100_000n, state);
             const { input: dep } = await fundDeposit(funding, bob, 30_000n);
-            const { coin: decoy, walletUtxo } = await mintShard(shard, bob, 100_000n, state, {
+            const { coin: decoy, walletUtxo } = await mintShard(openShard, bob, 100_000n, state, {
                 confirmBlocks: 0,
                 feeSats: 1_000n,
             });
             expect(await getMempoolEntry(decoy.txid)).toBeDefined();
-            await expect(
-                shard
+            await expectRejectsWith(
+                openShard
                     .merge(
                         coin,
                         decoy,
                         state,
                         "short",
-                        sign(shard.mergeDigest(coin, decoy, "short"), bob),
+                        sign(openShard.mergeDigest(coin, decoy, "short"), bob),
                     )
                     .fund(dep)
                     .change(bob.payoutScript)
                     .fee(8_000n)
                     .send(),
-            ).rejects.toThrow();
+                /INTERNAL_ERROR/,
+            );
             await rbfDoubleSpend(bob, walletUtxo);
             expect(await getMempoolEntry(decoy.txid)).toBeUndefined();
             await honestRefresh(coin);
         }
 
-        // F4: unconfirmed decoy shard with sequence stripped to 0xffffffff, RBF double-spent ->
-        // refused by contract sequence check.
+        // F4: unconfirmed decoy shard with sequence stripped to 0xffffffff -> script rejects sequence.
         {
-            const { coin } = await mintShard(shard, funder, 100_000n, state);
+            const { coin } = await mintShard(openShard, funder, 100_000n, state);
             const { input: dep } = await fundDeposit(funding, bob, 30_000n);
-            const { coin: decoy, walletUtxo } = await mintShard(shard, bob, 100_000n, state, {
+            const { coin: decoy, walletUtxo } = await mintShard(openShard, bob, 100_000n, state, {
                 confirmBlocks: 0,
                 feeSats: 1_000n,
             });
             expect(await getMempoolEntry(decoy.txid)).toBeDefined();
-            const tampered = shard
+            const tampered = openShard
                 .merge(
                     coin,
                     decoy,
                     state,
                     "short",
-                    sign(shard.mergeDigest(coin, decoy, "short"), bob),
+                    sign(openShard.mergeDigest(coin, decoy, "short"), bob),
                 )
                 .fund(dep)
                 .change(bob.payoutScript)
                 .fee(8_000n)
                 .build();
             tampered.updateInput(1, { sequence: 0xffffffff });
-            await expect(submitRawPsbt(client, tampered)).rejects.toThrow();
+            await expectRejectsWith(
+                submitRawPsbt(client, tampered),
+                /INVALID_ARK_PSBT.*OP_NUMEQUALVERIFY failed/,
+            );
             await rbfDoubleSpend(bob, walletUtxo);
             expect(await getMempoolEntry(decoy.txid)).toBeUndefined();
             await honestRefresh(coin);
         }
 
-        // F5: reuse an already-signed deposit for a second shard -> refused by arkd.
+        // F5: reuse an already-signed deposit for a second shard -> arkd refuses duplicate cosign.
         {
-            const { coin: shardA } = await mintShard(shard, funder, 100_000n, state);
-            const { coin: shardB } = await mintShard(shard, funder, 100_000n, state);
+            const { coin: shardA } = await mintShard(openShard, funder, 100_000n, state);
+            const { coin: shardB } = await mintShard(openShard, funder, 100_000n, state);
             const { input: sharedDep } = await fundDeposit(funding, bob, 30_000n);
 
-            const txA = await shard
-                .refresh(shardA, state, "short", sign(shard.refreshDigest(shardA, "short"), bob))
+            const txA = await openShard
+                .refresh(
+                    shardA,
+                    state,
+                    "short",
+                    sign(openShard.refreshDigest(shardA, "short"), bob),
+                )
                 .fund(sharedDep)
                 .change(bob.payoutScript)
                 .fee(8_000n)
                 .send();
             expect(await getMempoolEntry(txA)).toBeDefined();
 
-            // Attempt to reuse the exact same deposit on shardB at higher fee.
-            await expect(
-                shard
+            await expectRejectsWith(
+                openShard
                     .refresh(
                         shardB,
                         state,
                         "short",
-                        sign(shard.refreshDigest(shardB, "short"), bob),
+                        sign(openShard.refreshDigest(shardB, "short"), bob),
                     )
                     .fund(sharedDep)
                     .change(bob.payoutScript)
                     .fee(12_000n)
                     .send(),
-            ).rejects.toThrow();
+                /already|spent|cosigned|locked/i,
+            );
 
             await mine(1);
             expect((await getRawTx(txA)).confirmations).toBeGreaterThanOrEqual(1);
@@ -839,20 +951,20 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
         const legacyProgram = arkade.programFromArtifact(legacyArtifact, {
             singleOperatorKey: true,
         });
-        const [oraclePk, oracleB, oracleC] = terms.oraclePks;
-        const [backupPkA, backupPkB] = terms.backupPks;
+        const [oraclePk, oracleB, oracleC] = openTerms.oraclePks;
+        const [backupPkA, backupPkB] = openTerms.backupPks;
         const legacyContract = client.contract(legacyProgram, {
-            kind: BigInt(terms.kind),
-            strikeCents: terms.strikeCents,
-            limitCents: terms.limitCents,
-            expiry: terms.expiry,
+            kind: BigInt(openTerms.kind),
+            strikeCents: openTerms.strikeCents,
+            limitCents: openTerms.limitCents,
+            expiry: openTerms.expiry,
             oraclePk,
             oracleB,
             oracleC,
             backupPkA,
             backupPkB,
-            maxSettleFeeSats: terms.maxSettleFeeSats,
-            emergencyDelay: 4_194_306n, // 1024s BIP-68 time-encoded (0x400002)
+            maxSettleFeeSats: openTerms.maxSettleFeeSats,
+            emergencyDelay: 4_194_306n,
         });
 
         const alice = makeKey();
@@ -861,7 +973,6 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
         const state = makeState(alice, bob);
         const stateBytes = encodeShardState(state);
 
-        // Mint a 100,000-sat legacy shard and confirm 2 blocks.
         const mintUtxo = await fundWalletUtxo(alice, 150_000n, true);
         const legacyMintTxid = await spendWalletUtxo(
             alice,
@@ -873,8 +984,6 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
         await waitForEsploraTx(legacyMintTxid, 2);
         const legacyCoin: ShardCoin = { txid: legacyMintTxid, vout: 0, value: 100_000n };
 
-        // Attacker spends legacy shard via 0f2de8a's permissionless refresh() + an RBF wallet input
-        // at low fee (~2 sat/vB, below 5 sat/vB blockmintxfee so it stays in mempool).
         const rbfUtxo = await fundWalletUtxo(attacker, 20_000n, true);
         const attackPsbt = new OnchainSpend(
             client,
@@ -891,21 +1000,16 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
             witnessUtxo: { script: attacker.walletScript, amount: rbfUtxo.value },
             tapInternalKey: attacker.publicKey,
         });
-        attackPsbt.addOutput({ script: attacker.walletScript, amount: rbfUtxo.value - 1_500n });
+        attackPsbt.addOutput({ script: attacker.walletScript, amount: rbfUtxo.value - 1_200n });
         attackPsbt.signIdx(attacker.secret, 1);
 
-        // Original 0f2de8a contract accepts the wallet input -> arkd SIGNS and broadcasts it!
         const freezeTxid = await submitRawPsbt(client, attackPsbt);
         expect(await getMempoolEntry(freezeTxid)).toBeDefined();
 
-        // Attacker immediately RBF-double-spends the wallet input on L1 and mines a block.
         await rbfDoubleSpend(attacker, rbfUtxo, 15_000n);
         expect(await getMempoolEntry(freezeTxid)).toBeUndefined();
-
-        // The legacy shard UTXO is STILL unspent onchain in Bitcoin Core...
         expect(await getTxOut(legacyCoin.txid, legacyCoin.vout)).not.toBeNull();
 
-        // ...yet arkd REFUSES any honest spend of it because it already signed freezeTxid!
         const honestFeeUtxo = await fundWalletUtxo(alice, 20_000n, true);
         const honestPsbt = new OnchainSpend(
             client,
@@ -922,13 +1026,19 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
             witnessUtxo: { script: alice.walletScript, amount: honestFeeUtxo.value },
             tapInternalKey: alice.publicKey,
         });
-        honestPsbt.addOutput({ script: alice.walletScript, amount: honestFeeUtxo.value - 8_000n });
+        honestPsbt.addOutput({
+            script: alice.walletScript,
+            amount: honestFeeUtxo.value - 8_000n,
+        });
         honestPsbt.signIdx(alice.secret, 1);
 
-        await expect(submitRawPsbt(client, honestPsbt)).rejects.toThrow();
+        await expectRejectsWith(
+            submitRawPsbt(client, honestPsbt),
+            /already|spent|cosigned|locked/i,
+        );
     });
 
-    it("4. speeds up a stuck v3 settlement and a stuck chain of three v2 moves via P2A CPFP without the operator", {
+    it("4. speeds up a stuck v3 settlement and a stuck chain of three v2 moves via P2A CPFP with pre-confirmed fee coins (no operator)", {
         timeout: 300_000,
     }, async () => {
         const alice = makeKey();
@@ -936,14 +1046,17 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
         const funder = makeKey();
         const state = makeState(alice, bob);
 
-        // 4A. Stuck v3 settlement (below 5 sat/vB blockmintxfee) -> Long owner CPFP-bumps via
-        // its 240-sat P2A anchor with a v3 child, without calling arkd.
+        // 4A. Stuck v3 settlement (on fallbackShard) -> Long owner CPFP-bumps via its 240-sat
+        // P2A anchor using a pre-confirmed fee UTXO, with ZERO calls to arkd.
         {
-            const { coin } = await mintShard(shard, funder, 200_000n, state);
-            const fixPriceCents = 12_500_000n;
-            const fbDigest = fallbackFixingDigest(terms.expiry, fixPriceCents);
-            // 1,800 sats total = 240 anchor + 1,560 miner fee (~1.3 sat/vB: relays, below 3 sat/vB block floor).
-            const settleTxid = await shard
+            const { coin } = await mintShard(fallbackShard, funder, 200_000n, state);
+            // Pre-confirm the CPFP fee coin BEFORE broadcasting the stuck v3 settlement.
+            const aliceFeeUtxo = await fundWalletUtxo(alice, 60_000n, true);
+
+            const fixPriceCents = (fallbackTerms.strikeCents * 12n) / 10n;
+            const fbDigest = fallbackFixingDigest(fallbackTerms.expiry, fixPriceCents);
+            // 1,800 sats total = 240 anchor + 1,560 miner fee (~1.3 sat/vB: relays, below 2 sat/vB block floor).
+            const settleTxid = await fallbackShard
                 .settleFallback(
                     coin,
                     state,
@@ -963,7 +1076,7 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
             expect(await getMempoolEntry(settleTxid)).toBeDefined();
 
             // Long owner bumps via v3 TRUC P2A CPFP directly on Bitcoin Core (no operator).
-            const cpfpTxid = await cpfpViaP2A(alice, settleTxid, 3, 10_000n);
+            const cpfpTxid = await cpfpViaP2A(alice, settleTxid, aliceFeeUtxo, 3, 10_000n);
             await mine(1);
             const settledTx = await getRawTx(settleTxid);
             const childTx = await getRawTx(cpfpTxid);
@@ -974,55 +1087,54 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
             expect(settledTx.blockhash).toBe(childTx.blockhash);
         }
 
-        // 4B. Stuck chain of three v2 moves -> Short owner (the other side) CPFP-bumps the tail
-        // move's 240-sat P2A anchor with a v2 child, without calling arkd.
+        // 4B. Stuck chain of three v2 moves (on openShard) -> Short owner CPFP-bumps m3's
+        // 240-sat P2A anchor using a pre-confirmed fee UTXO, with ZERO calls to arkd.
         {
-            const { coin: c0 } = await mintShard(shard, funder, 200_000n, state);
-            const { input: d1 } = await fundDeposit(funding, alice, 25_000n);
-            const { input: d2 } = await fundDeposit(funding, alice, 25_000n);
-            const { input: d3 } = await fundDeposit(funding, alice, 25_000n);
+            const { coin: c0 } = await mintShard(openShard, funder, 200_000n, state);
+            const { input: d1 } = await fundDeposit(funding, alice, 30_000n);
+            const { input: d2 } = await fundDeposit(funding, alice, 30_000n);
+            const { input: d3 } = await fundDeposit(funding, alice, 30_000n);
+            const bobFeeUtxo = await fundWalletUtxo(bob, 80_000n, true);
 
-            // Each v2 move pays 1,500 sats miner fee (~1.4 sat/vB: relays, below 3 sat/vB block floor).
-            const m1 = await shard
-                .refresh(c0, state, "long", sign(shard.refreshDigest(c0, "long"), alice))
+            // Each v2 refresh (~793 vB) pays 1,000 sats miner fee (~1.26 sat/vB: relays, below 2 sat/vB).
+            const m1 = await openShard
+                .refresh(c0, state, "long", sign(openShard.refreshDigest(c0, "long"), alice))
                 .fund(d1)
                 .requireConfirmedShard(false)
                 .change(alice.payoutScript)
-                .fee(1_500n)
+                .fee(1_000n)
                 .send();
             await waitForEsploraTx(m1, 0);
 
             const c1: ShardCoin = { txid: m1, vout: 0, value: 200_000n };
-            const m2 = await shard
-                .refresh(c1, state, "long", sign(shard.refreshDigest(c1, "long"), alice))
+            const m2 = await openShard
+                .refresh(c1, state, "long", sign(openShard.refreshDigest(c1, "long"), alice))
                 .fund(d2)
                 .requireConfirmedShard(false)
                 .change(alice.payoutScript)
-                .fee(1_500n)
+                .fee(1_000n)
                 .send();
             await waitForEsploraTx(m2, 0);
 
             const c2: ShardCoin = { txid: m2, vout: 0, value: 200_000n };
-            const m3 = await shard
-                .refresh(c2, state, "long", sign(shard.refreshDigest(c2, "long"), alice))
+            const m3 = await openShard
+                .refresh(c2, state, "long", sign(openShard.refreshDigest(c2, "long"), alice))
                 .fund(d3)
                 .requireConfirmedShard(false)
                 .change(alice.payoutScript)
-                .fee(1_500n)
+                .fee(1_000n)
                 .send();
 
             expect(await getMempoolEntry(m1)).toBeDefined();
             expect(await getMempoolEntry(m2)).toBeDefined();
             expect(await getMempoolEntry(m3)).toBeDefined();
 
-            // Mine a block: all three low-fee moves remain stuck in the mempool.
             await mine(1);
             expect(await getMempoolEntry(m1)).toBeDefined();
             expect(await getMempoolEntry(m2)).toBeDefined();
             expect(await getMempoolEntry(m3)).toBeDefined();
 
-            // Short owner (Bob) bumps the 3-move chain via m3's P2A anchor (no operator).
-            const cpfpTxid = await cpfpViaP2A(bob, m3, 2, 25_000n);
+            const cpfpTxid = await cpfpViaP2A(bob, m3, bobFeeUtxo, 2, 25_000n);
             await mine(1);
 
             const [r1, r2, r3, rc] = await Promise.all([
@@ -1052,21 +1164,20 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
         const funder = makeKey();
 
         const s0 = makeState(alice, bob);
-        const { coin: c0 } = await mintShard(shard, funder, 200_000n, s0);
+        const { coin: c0 } = await mintShard(openShard, funder, 200_000n, s0);
         const { input: d1 } = await fundDeposit(funding, alice, 30_000n);
         const { input: d2 } = await fundDeposit(funding, carol, 30_000n);
         const { input: d3 } = await fundDeposit(funding, dave, 30_000n);
 
         const heightBefore = await blockCount();
 
-        // Move 1: Alice -> Carol (0 blocks between moves).
-        const tx1 = await shard
+        const tx1 = await openShard
             .transfer(c0, s0, {
                 side: "long",
                 newPk: carol.publicKey,
                 newProgram: carol.publicKey,
                 ownerSig: sign(
-                    shard.transferDigest(c0, "long", carol.publicKey, carol.publicKey),
+                    openShard.transferDigest(c0, "long", carol.publicKey, carol.publicKey),
                     alice,
                 ),
             })
@@ -1077,16 +1188,15 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
             .send();
         await waitForEsploraTx(tx1, 0);
 
-        // Move 2: Carol -> Dave.
         const c1: ShardCoin = { txid: tx1, vout: 0, value: 200_000n };
         const s1 = makeState(carol, bob);
-        const tx2 = await shard
+        const tx2 = await openShard
             .transfer(c1, s1, {
                 side: "long",
                 newPk: dave.publicKey,
                 newProgram: dave.publicKey,
                 ownerSig: sign(
-                    shard.transferDigest(c1, "long", dave.publicKey, dave.publicKey),
+                    openShard.transferDigest(c1, "long", dave.publicKey, dave.publicKey),
                     carol,
                 ),
             })
@@ -1097,16 +1207,15 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
             .send();
         await waitForEsploraTx(tx2, 0);
 
-        // Move 3: Dave -> Eve.
         const c2: ShardCoin = { txid: tx2, vout: 0, value: 200_000n };
         const s2 = makeState(dave, bob);
-        const tx3 = await shard
+        const tx3 = await openShard
             .transfer(c2, s2, {
                 side: "long",
                 newPk: eve.publicKey,
                 newProgram: eve.publicKey,
                 ownerSig: sign(
-                    shard.transferDigest(c2, "long", eve.publicKey, eve.publicKey),
+                    openShard.transferDigest(c2, "long", eve.publicKey, eve.publicKey),
                     dave,
                 ),
             })
@@ -1116,13 +1225,11 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
             .fee(8_000n)
             .send();
 
-        // No block was mined between any of the three moves.
         expect(await blockCount()).toBe(heightBefore);
         const entry3 = await getMempoolEntry(tx3);
         expect(entry3).toBeDefined();
         expect(entry3?.ancestorcount).toBe(3);
 
-        // Mine one block: all three confirm together with final state (Eve, Bob).
         await mine(1);
         const [r1, r2, r3] = await Promise.all([getRawTx(tx1), getRawTx(tx2), getRawTx(tx3)]);
         expect(r1.confirmations).toBeGreaterThanOrEqual(1);
@@ -1131,5 +1238,79 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
         expect(r1.blockhash).toBe(r3.blockhash);
         expect(r2.blockhash).toBe(r3.blockhash);
         expect(stateEquals(readShardStateFromTx(r3), makeState(eve, bob))).toBe(true);
+    });
+
+    it("6. refuses refresh after expiry and settles the netBurn survivor (self-paid) plus a second shard (sponsored) using a real live DIA print", {
+        timeout: 420_000,
+    }, async () => {
+        expect(lifecycleSurvivor).toBeDefined();
+        const { coin: survivor, state: stateEB, eve, bob } = lifecycleSurvivor;
+
+        // Prepare a second shard + deposit for sponsored DIA settlement while waiting for expiry.
+        const funder = makeKey();
+        const sponsor = makeKey();
+        const { coin: sponsoredCoin } = await mintShard(liveShard, funder, 200_000n, stateEB);
+        const { input: sponsorDep } = await fundDeposit(funding, sponsor, 30_000n);
+        const { input: postExpiryRefreshDep } = await fundDeposit(funding, bob, 30_000n);
+
+        // Wait until liveTerms.expiry has arrived, then prove refresh() is refused by the contract!
+        await sleepUntil(liveTerms.expiry);
+        await expectRejectsWith(
+            liveShard
+                .refresh(
+                    survivor,
+                    stateEB,
+                    "short",
+                    sign(liveShard.refreshDigest(survivor, "short"), bob),
+                )
+                .fund(postExpiryRefreshDep)
+                .change(bob.payoutScript)
+                .fee(8_000n)
+                .send(),
+            /INVALID_ARK_PSBT.*OP_VERIFY failed/,
+        );
+
+        // Fetch real live DIA BTC/USD print in [expiry, expiry + 60] and wait for expiry + 60.
+        const print = await diaPrint(liveTerms.expiry, liveTerms.expiry + 60n);
+        const fixDigest = fixingDigest(liveTerms.expiry, print);
+        const quorum = [
+            { oracle: 0 as const, signature: sign(fixDigest, oracles[0]) },
+            { oracle: 2 as const, signature: sign(fixDigest, oracles[2]) },
+        ] as const;
+        await sleepUntil(liveTerms.expiry + 60n);
+
+        // 6a. Self-paid settle() with real live DIA print on the Test 1 netBurn survivor.
+        const settleFee = 4_500n; // 240 anchor + 4,260 miner fee (~2.58 sat/vB > 2 sat/vB block floor)
+        const selfPaidTxid = await liveShard
+            .settle(survivor, stateEB, print, quorum, settleFee)
+            .send();
+        await mine(1);
+        await waitForEsploraTx(selfPaidTxid, 1);
+        const selfPaidTx = await getRawTx(selfPaidTxid);
+        const expectedSelf = settlePayouts(liveTerms, centsOf(print.price), 300_000n, settleFee);
+        expect(selfPaidTx.version).toBe(3);
+        expect(selfPaidTx.confirmations).toBeGreaterThanOrEqual(1);
+        expect(outputValueForScript(selfPaidTx, eve.payoutScript)).toBe(expectedSelf.longSats);
+        expect(outputValueForScript(selfPaidTx, bob.payoutScript)).toBe(expectedSelf.shortSats);
+        expect(outputValueForScript(selfPaidTx, ANCHOR_SCRIPT)).toBe(ANCHOR_SATS);
+        expect(expectedSelf.longSats + expectedSelf.shortSats + settleFee).toBe(300_000n);
+
+        // 6b. Sponsored settle() with real live DIA print (full payouts, fee paid by deposit).
+        const sponsoredTxid = await liveShard
+            .settle(sponsoredCoin, stateEB, print, quorum, 0n)
+            .fund(sponsorDep)
+            .change(sponsor.payoutScript)
+            .fee(8_000n)
+            .send();
+        await mine(1);
+        await waitForEsploraTx(sponsoredTxid, 1);
+        const sponsoredTx = await getRawTx(sponsoredTxid);
+        const expectedSpon = settlePayouts(liveTerms, centsOf(print.price), 200_000n, 0n);
+        expect(sponsoredTx.version).toBe(3);
+        expect(sponsoredTx.confirmations).toBeGreaterThanOrEqual(1);
+        expect(outputValueForScript(sponsoredTx, eve.payoutScript)).toBe(expectedSpon.longSats);
+        expect(outputValueForScript(sponsoredTx, bob.payoutScript)).toBe(expectedSpon.shortSats);
+        expect(outputValueForScript(sponsoredTx, ANCHOR_SCRIPT)).toBe(ANCHOR_SATS);
+        expect(expectedSpon.longSats + expectedSpon.shortSats).toBe(200_000n);
     });
 });

@@ -21,11 +21,15 @@ requirements, and security invariants.
   `merge` and `netBurn`, and settlements (v3 cannot spend an unconfirmed v2 parent). Any
   deposit-funded spend also waits 2 confirmations on the shard by default so a cancelled mint cannot
   trap the deposit.
-- **Pinning is not eliminated.** An owner can stack low-fee moves on a shard and delay the other
-  side (up to Bitcoin Core's mempool ancestor/descendant limits), though this cannot change the
-  settlement fixing payout. Every spend includes a 240-sat P2A anchor (`51024e73`) by default so
-  either owner can CPFP-bump a stuck transaction without the operator; settlements run at version 3
-  (TRUC) with the anchor enforced by the contract.
+- **Pinning is not eliminated.** Before expiry, an owner can stack low-fee moves on a shard and
+  delay the other side (up to Bitcoin Core's mempool ancestor/descendant limits), though this
+  cannot change the settlement fixing payout. At or after `expiry`, all owner moves (`transfer`,
+  `fillSale`, `split`, `merge`, `netBurn`, `refresh`) are refused by the contract so a losing side
+  cannot loop moves to stall version-3 settlement or reset the guardians' clock; only agreed
+  `burn`, `settle`, `settleFallback`, and guardian `emergencySweep` remain open. Every spend
+  includes a 240-sat P2A anchor (`51024e73`) by default so either owner can CPFP-bump a stuck
+  transaction without the operator; settlements run at version 3 (TRUC) with the anchor enforced by
+  the contract.
 - **Deadlines limit signing, not confirmation.** Deadlines on `fillSale`, `burn`, and `netBurn`
   are checked by the emulator when `arkd` signs (`OP_CHECKTIME`), not by Bitcoin `nLockTime`. A
   transaction signed before its deadline can still confirm on Bitcoin afterward.

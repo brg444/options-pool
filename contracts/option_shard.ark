@@ -156,6 +156,7 @@ contract OptionShard(
   ) {
     require(this.activeInputIndex == 0, "shard is input 0");
     lockedInputs(1);
+    require(!checkTime(expiry), "series expired");
     require(side == 0 || side == 1, "side");
     require(minSats >= 0, "minSats");
 
@@ -213,6 +214,7 @@ contract OptionShard(
   function split(int side, int splitSats, signature ownerSig) {
     require(this.activeInputIndex == 0, "shard is input 0");
     lockedInputs(1);
+    require(!checkTime(expiry), "series expired");
     require(side == 0 || side == 1, "side");
 
     int locked = tx.input.current.value;
@@ -246,6 +248,7 @@ contract OptionShard(
   function merge(int side, signature ownerSig) {
     require(this.activeInputIndex == 0 || this.activeInputIndex == 1, "merge inputs");
     lockedInputs(2);
+    require(!checkTime(expiry), "series expired");
     let shardSpk = tx.inputs[0].script;
     require(tx.inputs[1].script == shardSpk, "same series");
     require(tx.inputs[0].arkadeScriptHash == tx.inputs[1].arkadeScriptHash, "both merge");
@@ -328,6 +331,7 @@ contract OptionShard(
   ) {
     require(this.activeInputIndex == 0 || this.activeInputIndex == 1, "netBurn inputs");
     lockedInputs(2);
+    require(!checkTime(expiry), "series expired");
     let shardSpk = tx.inputs[0].script;
     require(tx.inputs[1].script == shardSpk, "same series");
     require(tx.inputs[0].arkadeScriptHash == tx.inputs[1].arkadeScriptHash, "both netBurn");
@@ -463,6 +467,7 @@ contract OptionShard(
   function refresh(int side, signature ownerSig) {
     require(this.activeInputIndex == 0, "shard is input 0");
     lockedInputs(1);
+    require(!checkTime(expiry), "series expired");
     bytes state = readState(0);
     let shardSpk = tx.inputs[0].script;
     require(side == 0 || side == 1, "side");

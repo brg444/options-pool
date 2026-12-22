@@ -57,10 +57,10 @@ export const SHARD_STATE_SIZE = 128;
 
 export function encodeShardState(state: ShardState): Uint8Array {
     assertValid("shard state", {
-        longPk: isValidXOnlyPubkey(state.longPk),
-        longProgram: isValidXOnlyPubkey(state.longProgram),
-        shortPk: isValidXOnlyPubkey(state.shortPk),
-        shortProgram: isValidXOnlyPubkey(state.shortProgram),
+        longPk: state.longPk.length === 32,
+        longProgram: state.longProgram.length === 32,
+        shortPk: state.shortPk.length === 32,
+        shortProgram: state.shortProgram.length === 32,
     });
     const out = new Uint8Array(SHARD_STATE_SIZE);
     out.set(state.longPk, 0);
@@ -85,7 +85,7 @@ export function decodeShardState(bytes: Uint8Array): ShardState {
 }
 
 export function p2trScript(program: Uint8Array): Uint8Array {
-    if (!isValidXOnlyPubkey(program)) throw new Error("expected valid 32-byte x-only P2TR key");
+    if (program.length !== 32) throw new Error("expected 32-byte P2TR program");
     return Uint8Array.from([0x51, 0x20, ...program]);
 }
 
@@ -93,9 +93,7 @@ export function scriptProgram(script: Uint8Array): Uint8Array {
     if (script.length !== 34 || script[0] !== 0x51 || script[1] !== 0x20) {
         throw new Error("expected a P2TR output script");
     }
-    const program = script.slice(2);
-    if (!isValidXOnlyPubkey(program)) throw new Error("expected valid 32-byte x-only P2TR key");
-    return program;
+    return script.slice(2);
 }
 
 /**
@@ -153,8 +151,13 @@ export class OptionShard {
     mintOutputs(collateralSats: bigint, state: ShardState): TxOutput[] {
         const shardProgram = scriptProgram(this.contract.pkScript).join();
         assertValid("mint", {
-            longProgram: state.longProgram.join() !== shardProgram,
-            shortProgram: state.shortProgram.join() !== shardProgram,
+            longPk: isValidXOnlyPubkey(state.longPk),
+            longProgram:
+                isValidXOnlyPubkey(state.longProgram) && state.longProgram.join() !== shardProgram,
+            shortPk: isValidXOnlyPubkey(state.shortPk),
+            shortProgram:
+                isValidXOnlyPubkey(state.shortProgram) &&
+                state.shortProgram.join() !== shardProgram,
             collateralSats: collateralSats >= this.minShardSats && collateralSats <= MAX_SATS,
         });
         this.assertPayable("mint", state.longProgram, state.shortProgram);
@@ -342,6 +345,10 @@ export class OptionShard {
             ownerSig: Uint8Array;
         },
     ): OnchainSpend {
+        assertValid("transfer", {
+            newPk: isValidXOnlyPubkey(params.newPk),
+            newProgram: isValidXOnlyPubkey(params.newProgram),
+        });
         const nextState: ShardState =
             params.side === "long"
                 ? { ...state, longPk: params.newPk, longProgram: params.newProgram }
@@ -386,7 +393,11 @@ export class OptionShard {
         },
     ): OnchainSpend {
         const paid = params.paidSats ?? params.minSats;
+        const sellerProgram = scriptProgram(params.sellerScript);
         assertValid("sale", {
+            buyerPk: isValidXOnlyPubkey(params.buyerPk),
+            buyerProgram: isValidXOnlyPubkey(params.buyerProgram),
+            sellerScript: isValidXOnlyPubkey(sellerProgram),
             minSats: params.minSats >= DUST_SATS,
             paidSats: paid >= params.minSats,
             deadline: params.deadline > 0n,
@@ -395,7 +406,7 @@ export class OptionShard {
             params.side === "long"
                 ? { ...state, longPk: params.buyerPk, longProgram: params.buyerProgram }
                 : { ...state, shortPk: params.buyerPk, shortProgram: params.buyerProgram };
-        this.assertPayable("sale", params.buyerProgram, scriptProgram(params.sellerScript));
+        this.assertPayable("sale", params.buyerProgram, sellerProgram);
         return this.spend(
             [
                 {
