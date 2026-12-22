@@ -3,7 +3,12 @@ import { hex } from "@scure/base";
 import artifact from "./artifacts/FundingCoin.json";
 import { OnchainSpend, type ShardCoin, type TxOutput } from "./onchain";
 import { assertValid, DUST_SATS } from "./payoff";
-import { csvSequence } from "./timelock";
+import {
+    assertBoardingDelay,
+    assertCsvDelay,
+    csvSequence,
+    readBoardingExitDelay,
+} from "./timelock";
 
 export const OWNER_PACKET_TYPE = 33;
 
@@ -39,12 +44,29 @@ export class FundingCoin {
             emergencyDelaySeconds:
                 operatorDelay !== undefined && terms.emergencyDelaySeconds >= operatorDelay,
         });
+        assertCsvDelay(terms.emergencyDelaySeconds);
         const program = arkade.programFromArtifact(artifact, { singleOperatorKey: true });
         this.contract = client.contract(program, {
             backupPkA,
             backupPkB,
             emergencyDelay: csvSequence(terms.emergencyDelaySeconds),
         });
+    }
+
+    /**
+     * Create a `FundingCoin` after checking `emergencyDelaySeconds` against the operator's
+     * advertised `boardingExitDelay` (refusing if unavailable or shorter).
+     */
+    static async create(
+        client: arkade.Arkade,
+        terms: {
+            backupPks: readonly [Uint8Array, Uint8Array];
+            emergencyDelaySeconds: bigint;
+        },
+    ): Promise<FundingCoin> {
+        const boardingExitDelay = await readBoardingExitDelay(client);
+        assertBoardingDelay(terms.emergencyDelaySeconds, boardingExitDelay);
+        return new FundingCoin(client, terms);
     }
 
     /**

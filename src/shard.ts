@@ -22,7 +22,12 @@ import {
     type SeriesPayoffTerms,
     settlePayouts,
 } from "./payoff";
-import { csvSequence } from "./timelock";
+import {
+    assertBoardingDelay,
+    assertCsvDelay,
+    csvSequence,
+    readBoardingExitDelay,
+} from "./timelock";
 
 export type Side = "long" | "short";
 
@@ -123,6 +128,16 @@ export class OptionShard {
             emergencyDelay: csvSequence(terms.emergencyDelaySeconds),
             fundingProgram: scriptProgram(this.funding.contract.pkScript),
         });
+    }
+
+    /**
+     * Create an `OptionShard` after checking `emergencyDelaySeconds` against the operator's
+     * advertised `boardingExitDelay` (refusing if unavailable or shorter).
+     */
+    static async create(client: arkade.Arkade, terms: ShardTerms): Promise<OptionShard> {
+        const boardingExitDelay = await readBoardingExitDelay(client);
+        assertBoardingDelay(terms.emergencyDelaySeconds, boardingExitDelay);
+        return new OptionShard(client, terms);
     }
 
     /** Smallest shard to mint or split to: at least 20 times the settlement fee cap. */
@@ -742,6 +757,7 @@ function assertTerms(client: arkade.Arkade, terms: ShardTerms): void {
         emergencyDelaySeconds:
             operatorDelay !== undefined && terms.emergencyDelaySeconds >= operatorDelay,
     });
+    assertCsvDelay(terms.emergencyDelaySeconds);
 }
 
 function distinct(keys: readonly Uint8Array[]): boolean {
