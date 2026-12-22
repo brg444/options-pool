@@ -31,6 +31,7 @@ import {
 
 const [{ expiry, print }] = DIA_PRINTS;
 const SETTLE_AT = expiry + 60n;
+const DEADLINE = expiry + 3_600n;
 
 const ALICE = keyPair(2);
 const BOB = keyPair(3);
@@ -325,20 +326,16 @@ describe("OptionShard.burn & netBurn", () => {
         const aliceScript = p2trScript(ALICE.publicKey);
         const bobScript = p2trScript(BOB.publicKey);
 
-        const longSig = schnorr.sign(
-            shard.burnDigest(coin, "long", 30_000n, aliceScript),
-            ALICE.secret,
-        );
-        const shortSig = schnorr.sign(
-            shard.burnDigest(coin, "short", 69_500n, bobScript),
-            BOB.secret,
-        );
+        const digest = shard.burnDigest(coin, 30_000n, aliceScript, 69_500n, bobScript, DEADLINE);
+        const longSig = schnorr.sign(digest, ALICE.secret);
+        const shortSig = schnorr.sign(digest, BOB.secret);
         const spend = shard
             .burn(coin, {
                 longOutSats: 30_000n,
                 longScript: aliceScript,
                 shortOutSats: 69_500n,
                 shortScript: bobScript,
+                deadline: DEADLINE,
                 longSig,
                 shortSig,
             })
@@ -357,11 +354,9 @@ describe("OptionShard.burn & netBurn", () => {
         const coin1 = mintShardCoin(shard.contract.pkScript, 100_000n, state1);
         const mmScript = p2trScript(MM.publicKey);
 
-        const longSig = schnorr.sign(
-            shard.netBurnDigest(coin0, "long", 99_500n, mmScript),
-            MM.secret,
-        );
-        const shortSig = schnorr.sign(shard.netBurnDigest(coin1, "short", 0n, mmScript), MM.secret);
+        const digest = shard.netBurnDigest(coin0, coin1, 99_500n, mmScript, 0n, mmScript, DEADLINE);
+        const longSig = schnorr.sign(digest, MM.secret);
+        const shortSig = schnorr.sign(digest, MM.secret);
 
         const netBurnTx = shard
             .netBurn(coin0, state0, coin1, state1, {
@@ -369,6 +364,7 @@ describe("OptionShard.burn & netBurn", () => {
                 longScript: mmScript,
                 shortOutSats: 0n,
                 shortScript: mmScript,
+                deadline: DEADLINE,
                 longSig,
                 shortSig,
             })
@@ -401,16 +397,15 @@ describe("OptionShard.burn & netBurn", () => {
         const coin0 = mintShardCoin(shard.contract.pkScript, 100_000n, state0);
         const coin1 = mintShardCoin(shard.contract.pkScript, 100_000n, state1);
         const mmScript = p2trScript(MM.publicKey);
-        const longSig = schnorr.sign(
-            shard.netBurnDigest(coin0, "long", 99_500n, mmScript),
-            MM.secret,
-        );
-        const shortSig = schnorr.sign(shard.netBurnDigest(coin1, "short", 0n, mmScript), MM.secret);
+        const digest = shard.netBurnDigest(coin0, coin1, 99_500n, mmScript, 0n, mmScript, DEADLINE);
+        const longSig = schnorr.sign(digest, MM.secret);
+        const shortSig = schnorr.sign(digest, MM.secret);
         const args = [
             99_500n,
             { program: MM.publicKey, version: 1n },
             0n,
             { program: MM.publicKey, version: 1n },
+            DEADLINE,
             longSig,
             shortSig,
         ];
@@ -439,22 +434,20 @@ describe("OptionShard.burn & netBurn", () => {
         const coin0 = mintShardCoin(shard.contract.pkScript, 100_000n, state0);
         const coin1 = mintShardCoin(shard.contract.pkScript, 100_000n, state1);
         const mmScript = p2trScript(MM.publicKey);
-        const burnLongSig = schnorr.sign(
-            shard.burnDigest(coin0, "long", 99_500n, mmScript),
-            MM.secret,
+        const burnDigest = shard.burnDigest(coin0, 99_500n, mmScript, 0n, mmScript, DEADLINE);
+        const burnLongSig = schnorr.sign(burnDigest, MM.secret);
+        const burnShortSig = schnorr.sign(burnDigest, KUKKS.secret);
+        const netDigest = shard.netBurnDigest(
+            coin0,
+            coin1,
+            99_500n,
+            mmScript,
+            0n,
+            mmScript,
+            DEADLINE,
         );
-        const burnShortSig = schnorr.sign(
-            shard.burnDigest(coin0, "short", 0n, mmScript),
-            KUKKS.secret,
-        );
-        const netLongSig = schnorr.sign(
-            shard.netBurnDigest(coin0, "long", 99_500n, mmScript),
-            MM.secret,
-        );
-        const netShortSig = schnorr.sign(
-            shard.netBurnDigest(coin1, "short", 0n, mmScript),
-            MM.secret,
-        );
+        const netLongSig = schnorr.sign(netDigest, MM.secret);
+        const netShortSig = schnorr.sign(netDigest, MM.secret);
         const mixed = new OnchainSpend(
             client,
             [
@@ -466,6 +459,7 @@ describe("OptionShard.burn & netBurn", () => {
                         { program: MM.publicKey, version: 1n },
                         0n,
                         { program: MM.publicKey, version: 1n },
+                        DEADLINE,
                         burnLongSig,
                         burnShortSig,
                     ],
@@ -479,6 +473,7 @@ describe("OptionShard.burn & netBurn", () => {
                         { program: MM.publicKey, version: 1n },
                         0n,
                         { program: MM.publicKey, version: 1n },
+                        DEADLINE,
                         netLongSig,
                         netShortSig,
                     ],

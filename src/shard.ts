@@ -182,40 +182,66 @@ export class OptionShard {
         );
     }
 
-    /** Digest signed by `side` owner for single-shard oracle-free `burn()`. */
+    /** Digest both owners sign for `burn()`: one statement covering both payouts. */
     burnDigest(
         coin: Pick<ShardCoin, "txid" | "vout">,
-        side: Side,
-        outSats: bigint,
-        recipientScript: Uint8Array,
+        longOutSats: bigint,
+        longScript: Uint8Array,
+        shortOutSats: bigint,
+        shortScript: Uint8Array,
+        deadline: bigint,
     ): Uint8Array {
-        return sha256(
-            concat(
-                utf8("os/burn/v1"),
-                scriptBytes(this.contract.pkScript),
-                outpointBytes(coin),
-                Uint8Array.of(side === "long" ? 0 : 1),
-                u64LE(outSats),
-                scriptBytes(recipientScript),
-            ),
+        return this.pairDigest(
+            "os/burn/v2",
+            [coin],
+            longOutSats,
+            longScript,
+            shortOutSats,
+            shortScript,
+            deadline,
         );
     }
 
-    /** Digest signed by `longPk0` (on input 0) or `shortPk1` (on input 1) for cross-shard `netBurn()`. */
+    /** Digest `longPk0` and `shortPk1` both sign for `netBurn()`: both shards and both payouts. */
     netBurnDigest(
-        coin: Pick<ShardCoin, "txid" | "vout">,
-        side: Side,
-        outSats: bigint,
-        recipientScript: Uint8Array,
+        coin0: Pick<ShardCoin, "txid" | "vout">,
+        coin1: Pick<ShardCoin, "txid" | "vout">,
+        longOutSats: bigint,
+        longScript: Uint8Array,
+        shortOutSats: bigint,
+        shortScript: Uint8Array,
+        deadline: bigint,
+    ): Uint8Array {
+        return this.pairDigest(
+            "os/netburn/v2",
+            [coin0, coin1],
+            longOutSats,
+            longScript,
+            shortOutSats,
+            shortScript,
+            deadline,
+        );
+    }
+
+    private pairDigest(
+        tag: string,
+        coins: Pick<ShardCoin, "txid" | "vout">[],
+        lo: bigint,
+        ls: Uint8Array,
+        so: bigint,
+        ss: Uint8Array,
+        deadline: bigint,
     ): Uint8Array {
         return sha256(
             concat(
-                utf8("os/netburn/v1"),
+                utf8(tag),
                 scriptBytes(this.contract.pkScript),
-                outpointBytes(coin),
-                Uint8Array.of(side === "long" ? 0 : 1),
-                u64LE(outSats),
-                scriptBytes(recipientScript),
+                ...coins.map(outpointBytes),
+                u64LE(lo),
+                sha256(scriptBytes(ls)),
+                u64LE(so),
+                sha256(scriptBytes(ss)),
+                u64LE(deadline),
             ),
         );
     }
@@ -365,6 +391,8 @@ export class OptionShard {
             longScript: Uint8Array;
             shortOutSats: bigint;
             shortScript: Uint8Array;
+            /** Unix seconds after which the operator no longer signs this close. */
+            deadline: bigint;
             longSig: Uint8Array;
             shortSig: Uint8Array;
         },
@@ -373,6 +401,7 @@ export class OptionShard {
             longOutSats: params.longOutSats >= 0n,
             shortOutSats: params.shortOutSats >= 0n,
             total: params.longOutSats + params.shortOutSats <= coin.value,
+            deadline: params.deadline > 0n,
         });
         const outputs = pairOutputs(
             params.longOutSats,
@@ -391,6 +420,7 @@ export class OptionShard {
                         spkArg(params.longScript),
                         params.shortOutSats,
                         spkArg(params.shortScript),
+                        params.deadline,
                         params.longSig,
                         params.shortSig,
                     ],
@@ -415,6 +445,8 @@ export class OptionShard {
             longScript: Uint8Array;
             shortOutSats: bigint;
             shortScript: Uint8Array;
+            /** Unix seconds after which the operator no longer signs this close. */
+            deadline: bigint;
             longSig: Uint8Array;
             shortSig: Uint8Array;
         },
@@ -424,6 +456,7 @@ export class OptionShard {
             longOutSats: params.longOutSats >= 0n,
             shortOutSats: params.shortOutSats >= 0n,
             total: params.longOutSats + params.shortOutSats <= coin0.value,
+            deadline: params.deadline > 0n,
         });
         const survivingState: ShardState = {
             longPk: state1.longPk,
@@ -436,6 +469,7 @@ export class OptionShard {
             spkArg(params.longScript),
             params.shortOutSats,
             spkArg(params.shortScript),
+            params.deadline,
             params.longSig,
             params.shortSig,
         ];

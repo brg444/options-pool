@@ -222,11 +222,13 @@ contract OptionShard(
   }
 
   // Oracle-free early close of a single shard signed by both its Long and Short owners.
+  // Until deadline, so the first to sign does not leave the other an open-ended option.
   function burn(
     int longOutSats,
     ScriptPubKey longScript,
     int shortOutSats,
     ScriptPubKey shortScript,
+    int deadline,
     signature longSig,
     signature shortSig
   ) {
@@ -234,6 +236,7 @@ contract OptionShard(
     int locked = tx.input.current.value;
     require(locked >= SeriesPayoffs.MIN_MINT && locked <= SeriesPayoffs.Q_MAX, "shard bounds");
     require(longOutSats >= 0 && shortOutSats >= 0 && longOutSats + shortOutSats <= locked, "burn split");
+    require(deadline > 0 && !checkTime(deadline), "burn expired");
 
     bytes state = readState(0);
     let shardSpk = tx.inputs[0].script;
@@ -243,25 +246,18 @@ contract OptionShard(
     pubkey longPk = pubkey(substr(state, 0, 32));
     pubkey shortPk = pubkey(substr(state, 64, 32));
 
-    bytes32 longMsg = sha256(
-      bytes("os/burn/v1")
+    bytes32 msg = sha256(
+      bytes("os/burn/v2")
         + shardBytes
         + opBytes
-        + int2bytes(0, 1)
         + int2bytes(longOutSats, 8)
-        + scriptBytes(longScript)
-    );
-    require(checkSigFromStack(longSig, longPk, longMsg), "long sig");
-
-    bytes32 shortMsg = sha256(
-      bytes("os/burn/v1")
-        + shardBytes
-        + opBytes
-        + int2bytes(1, 1)
+        + sha256(scriptBytes(longScript))
         + int2bytes(shortOutSats, 8)
-        + scriptBytes(shortScript)
+        + sha256(scriptBytes(shortScript))
+        + int2bytes(deadline, 8)
     );
-    require(checkSigFromStack(shortSig, shortPk, shortMsg), "short sig");
+    require(checkSigFromStack(longSig, longPk, msg), "long sig");
+    require(checkSigFromStack(shortSig, shortPk, msg), "short sig");
 
     enforcePairPayouts(shardSpk, 0, longOutSats, longScript, shortOutSats, shortScript);
   }
@@ -273,6 +269,7 @@ contract OptionShard(
     ScriptPubKey longScript,
     int shortOutSats,
     ScriptPubKey shortScript,
+    int deadline,
     signature longSig,
     signature shortSig
   ) {
@@ -285,6 +282,7 @@ contract OptionShard(
     int q1 = tx.inputs[1].value;
     require(q0 == q1 && q0 >= SeriesPayoffs.MIN_MINT && q0 <= SeriesPayoffs.Q_MAX, "matching size");
     require(longOutSats >= 0 && shortOutSats >= 0 && longOutSats + shortOutSats <= q0, "netBurn split");
+    require(deadline > 0 && !checkTime(deadline), "netBurn expired");
 
     bytes state0 = readState(0);
     bytes state1 = readState(1);
@@ -293,25 +291,19 @@ contract OptionShard(
     pubkey longPk0 = pubkey(substr(state0, 0, 32));
     pubkey shortPk1 = pubkey(substr(state1, 64, 32));
 
-    bytes32 longMsg = sha256(
-      bytes("os/netburn/v1")
+    bytes32 msg = sha256(
+      bytes("os/netburn/v2")
         + shardBytes
         + outpointBytes(0)
-        + int2bytes(0, 1)
-        + int2bytes(longOutSats, 8)
-        + scriptBytes(longScript)
-    );
-    require(checkSigFromStack(longSig, longPk0, longMsg), "long0 sig");
-
-    bytes32 shortMsg = sha256(
-      bytes("os/netburn/v1")
-        + shardBytes
         + outpointBytes(1)
-        + int2bytes(1, 1)
+        + int2bytes(longOutSats, 8)
+        + sha256(scriptBytes(longScript))
         + int2bytes(shortOutSats, 8)
-        + scriptBytes(shortScript)
+        + sha256(scriptBytes(shortScript))
+        + int2bytes(deadline, 8)
     );
-    require(checkSigFromStack(shortSig, shortPk1, shortMsg), "short1 sig");
+    require(checkSigFromStack(longSig, longPk0, msg), "long0 sig");
+    require(checkSigFromStack(shortSig, shortPk1, msg), "short1 sig");
 
     bytes nextState = substr(state1, 0, 64) + substr(state0, 64, 64);
     require(tx.outputs[0].script == shardSpk && tx.outputs[0].value >= q0, "surviving shard");
