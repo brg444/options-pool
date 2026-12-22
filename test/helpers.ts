@@ -15,7 +15,8 @@ import { vi } from "vitest";
 import {
     type DiaPrint,
     encodeShardState,
-    type ForeignL1Input,
+    FundingCoin,
+    type FundingInput,
     type OnchainSpend,
     p2trScript,
     SeriesKind,
@@ -99,6 +100,12 @@ export const client = await arkade.Arkade.connect({
     },
 });
 
+export const FUNDING = new FundingCoin(client, TERMS);
+
+const FUNDING_SCRIPT = hex.encode(
+    FUNDING.contract.vtxoScript.functionByName("spend")?.arkadeScript ?? new Uint8Array(),
+);
+
 export function keyPair(seed: number) {
     const secret = new Uint8Array(32).fill(seed);
     return { secret, publicKey: schnorr.getPublicKey(secret) };
@@ -117,14 +124,25 @@ export function mintShardCoin(shardScript: Uint8Array, sats: bigint, state: Shar
     return { txid: tx.id, vout: 0, value: sats };
 }
 
-/** Register a synthetic L1 wallet UTXO for paying purchase price or miner fees. */
-export function l1WalletCoin(sats: bigint, seed = 20): ForeignL1Input {
-    const script = p2trScript(keyPair(seed).publicKey);
+/** Register a synthetic `FundingCoin` deposit paying purchase price or miner fees. */
+export function deposit(sats: bigint, seed = 20, funding = FUNDING): FundingInput {
+    const owner = keyPair(seed);
     const tx = new Transaction({ version: 2, allowUnknownOutputs: true });
     tx.addInput({ txid: new Uint8Array(32).fill((sources.size % 250) + 1), index: sources.size });
-    tx.addOutput({ script, amount: sats });
+    for (const out of funding.depositOutputs(sats, owner.publicKey)) tx.addOutput(out);
     sources.set(tx.id, tx);
-    return { txid: tx.id, vout: 0, value: sats, script };
+    return funding.input({ txid: tx.id, vout: 0, value: sats }, (digest) =>
+        schnorr.sign(digest, owner.secret),
+    );
+}
+
+/** Register a synthetic output of an ordinary wallet. */
+export function walletCoin(sats: bigint) {
+    const tx = new Transaction({ version: 2, allowUnknownOutputs: true });
+    tx.addInput({ txid: new Uint8Array(32).fill((sources.size % 250) + 1), index: sources.size });
+    tx.addOutput({ script: p2trScript(keyPair(20).publicKey), amount: sats });
+    sources.set(tx.id, tx);
+    return { txid: hex.decode(tx.id), index: 0 };
 }
 
 /** Record an executed spend tx so its child outputs can be spent in subsequent VM steps. */
@@ -169,18 +187,22 @@ export async function runOnchain(
     try {
         const results: ExecuteResult[] = [];
         for (const [idx, entry] of entries.entries()) {
-            const leaf = contract.vtxoScript.functionByName(names[idx]!);
+            const isFunding = hex.encode(entry.script) === FUNDING_SCRIPT;
+            const leaf = isFunding
+                ? FUNDING.contract.vtxoScript.functionByName("spend")
+                : contract.vtxoScript.functionByName(names[idx]!);
             if (!leaf) throw new Error(`unknown function leaf ${names[idx]}`);
-            results.push(
-                await execute({
-                    script: hex.encode(entry.script),
-                    leaf: hex.encode(leaf.leafScript),
-                    stack: RawWitness.decode(entry.witness ?? Uint8Array.of(0)).map(hex.encode),
-                    tx: hex.encode(tx.unsignedTx),
-                    inputIndex: entry.vin,
-                    prevouts,
-                }),
-            );
+            const result = await execute({
+                script: hex.encode(entry.script),
+                leaf: hex.encode(leaf.leafScript),
+                stack: RawWitness.decode(entry.witness ?? Uint8Array.of(0)).map(hex.encode),
+                tx: hex.encode(tx.unsignedTx),
+                inputIndex: entry.vin,
+                prevouts,
+            });
+            // Deposits are part of the setup: only shard inputs are under test.
+            if (!isFunding) results.push(result);
+            else if (!result.valid) throw new Error(`deposit refused: ${result.error}`);
         }
         return results;
     } finally {

@@ -1,7 +1,7 @@
+export { FundingCoin, type FundingInput, OWNER_PACKET_TYPE } from "./funding";
 export { centsOf, type DiaPrint, fixingDigest, type QuorumSignature } from "./fixing";
 export {
     encodeShardMintOutputs,
-    type ForeignL1Input,
     OnchainSpend,
     type ShardCoin,
     STATE_PACKET_TYPE,
@@ -31,3 +31,4 @@ export {
     type ShardTerms,
     type Side,
 } from "./shard";
+export { CONFIRMATIONS } from "./timelock";

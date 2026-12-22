@@ -1,8 +1,9 @@
-import { arkade, timelockToSequence } from "@arkade-os/sdk";
+import { arkade } from "@arkade-os/sdk";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { hex } from "@scure/base";
 import artifact from "./artifacts/OptionShard.json";
 import { centsOf, type DiaPrint, type QuorumSignature } from "./fixing";
+import { FundingCoin } from "./funding";
 import {
     encodeShardMintOutputs,
     OnchainSpend,
@@ -19,6 +20,7 @@ import {
     type SeriesPayoffTerms,
     settlePayouts,
 } from "./payoff";
+import { csvSequence } from "./timelock";
 
 export type Side = "long" | "short";
 
@@ -93,6 +95,8 @@ export function scriptProgram(script: Uint8Array): Uint8Array {
  */
 export class OptionShard {
     readonly contract: arkade.ArkadeContract;
+    /** The only deposits this series accepts as outside money. Same guardians and delay. */
+    readonly funding: FundingCoin;
 
     constructor(
         readonly client: arkade.Arkade,
@@ -101,6 +105,7 @@ export class OptionShard {
         assertTerms(client, terms);
         const [oraclePk, oracleB, oracleC] = terms.oraclePks;
         const [backupPkA, backupPkB] = terms.backupPks;
+        this.funding = new FundingCoin(client, terms);
         const program = arkade.programFromArtifact(artifact, { singleOperatorKey: true });
         this.contract = client.contract(program, {
             kind: BigInt(terms.kind),
@@ -114,6 +119,7 @@ export class OptionShard {
             backupPkB,
             maxSettleFeeSats: terms.maxSettleFeeSats,
             emergencyDelay: csvSequence(terms.emergencyDelaySeconds),
+            fundingProgram: scriptProgram(this.funding.contract.pkScript),
         });
     }
 
@@ -131,6 +137,7 @@ export class OptionShard {
             shortProgram: state.shortProgram.join() !== shardProgram,
             collateralSats: collateralSats >= this.minShardSats && collateralSats <= MAX_SATS,
         });
+        this.assertPayable("mint", state.longProgram, state.shortProgram);
         return encodeShardMintOutputs(
             this.contract.pkScript,
             collateralSats,
@@ -282,6 +289,12 @@ export class OptionShard {
         );
     }
 
+    /** A payout to the deposit address would lack an owner packet and stay locked. */
+    private assertPayable(what: string, ...programs: Uint8Array[]): void {
+        const reserved = scriptProgram(this.funding.contract.pkScript).join();
+        assertValid(what, { depositAddress: programs.every((p) => p.join() !== reserved) });
+    }
+
     /** Direct owner-signed transfer of one side to `(newPk, newProgram)` without counterparty online. */
     transfer(
         coin: ShardCoin,
@@ -297,6 +310,7 @@ export class OptionShard {
             params.side === "long"
                 ? { ...state, longPk: params.newPk, longProgram: params.newProgram }
                 : { ...state, shortPk: params.newPk, shortProgram: params.newProgram };
+        this.assertPayable("transfer", params.newProgram);
         const dummySeller = p2trScript(params.newProgram);
         return new OnchainSpend(
             this.client,
@@ -346,6 +360,7 @@ export class OptionShard {
             params.side === "long"
                 ? { ...state, longPk: params.buyerPk, longProgram: params.buyerProgram }
                 : { ...state, shortPk: params.buyerPk, shortProgram: params.buyerProgram };
+        this.assertPayable("sale", params.buyerProgram, scriptProgram(params.sellerScript));
         return new OnchainSpend(
             this.client,
             [
@@ -446,6 +461,11 @@ export class OptionShard {
             total: params.longOutSats + params.shortOutSats <= coin.value,
             deadline: params.deadline > 0n,
         });
+        this.assertPayable(
+            "burn",
+            scriptProgram(params.longScript),
+            scriptProgram(params.shortScript),
+        );
         const outputs = pairOutputs(
             params.longOutSats,
             params.longScript,
@@ -501,6 +521,11 @@ export class OptionShard {
             total: params.longOutSats + params.shortOutSats <= coin0.value,
             deadline: params.deadline > 0n,
         });
+        this.assertPayable(
+            "netBurn",
+            scriptProgram(params.longScript),
+            scriptProgram(params.shortScript),
+        );
         const survivingState: ShardState = {
             longPk: state1.longPk,
             longProgram: state1.longProgram,
@@ -671,8 +696,4 @@ function assertTerms(client: arkade.Arkade, terms: ShardTerms): void {
 
 function distinct(keys: readonly Uint8Array[]): boolean {
     return new Set(keys.map((k) => k.join())).size === keys.length;
-}
-
-function csvSequence(seconds: bigint): bigint {
-    return BigInt(timelockToSequence({ type: "seconds", value: seconds }));
 }

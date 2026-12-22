@@ -18,7 +18,7 @@ import {
     client,
     DIA_PRINTS,
     keyPair,
-    l1WalletCoin,
+    deposit,
     mintShardCoin,
     ORACLES,
     runOnchain,
@@ -60,10 +60,7 @@ const { contract } = shard;
 const state = stateOf(ALICE, BOB);
 const mint = (owners = state) => mintShardCoin(contract.pkScript, 100_000n, owners);
 const paid = (spend: OnchainSpend) =>
-    spend
-        .fund([l1WalletCoin(20_000n, 41)])
-        .change(attackerScript)
-        .fee(2_000n);
+    spend.fund(deposit(20_000n, 41)).change(attackerScript).fee(2_000n);
 
 /** The Arkade Script opcode a spend fails on, so a case cannot pass for another reason. */
 async function failsOn(spend: OnchainSpend, fn: string, now: bigint, opcode: string) {

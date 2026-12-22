@@ -1,0 +1,115 @@
+{
+    "formatVersion": 1,
+    "contractName": "FundingCoin",
+    "constructorInputs": [
+        {
+            "name": "backupPkA",
+            "type": "pubkey"
+        },
+        {
+            "name": "backupPkB",
+            "type": "pubkey"
+        },
+        {
+            "name": "emergencyDelay",
+            "type": "int"
+        }
+    ],
+    "functions": [
+        {
+            "name": "spend",
+            "arkade": {
+                "inputs": [
+                    {
+                        "name": "ownerSig",
+                        "type": "signature"
+                    }
+                ],
+                "asm": [
+                    "OP_PUSHCURRENTINPUTINDEX",
+                    "OP_INSPECTVERSION",
+                    "OP_2",
+                    "OP_GREATERTHANOREQUAL",
+                    "OP_VERIFY",
+                    "OP_DUP",
+                    "OP_INSPECTINPUTSEQUENCE",
+                    "OP_2",
+                    "OP_NUMEQUALVERIFY",
+                    "33",
+                    "OP_SWAP",
+                    "OP_INSPECTINPUTPACKET",
+                    "OP_DUP",
+                    "OP_VERIFY",
+                    "OP_1",
+                    "OP_EQUALVERIFY",
+                    "OP_SIZE",
+                    "32",
+                    "OP_NUMEQUALVERIFY",
+                    "OP_CHECKSIG"
+                ]
+            },
+            "leaves": [
+                {
+                    "name": "spend",
+                    "witness": [
+                        {
+                            "name": "operatorSig",
+                            "type": "signature",
+                            "encoding": "schnorr-64",
+                            "injected": true
+                        }
+                    ],
+                    "asm": [
+                        "<OPERATOR_KEY:spend>",
+                        "OP_CHECKSIG"
+                    ]
+                }
+            ]
+        },
+        {
+            "name": "emergencySweep",
+            "leaves": [
+                {
+                    "name": "emergencySweep",
+                    "witness": [
+                        {
+                            "name": "sigA",
+                            "type": "signature",
+                            "encoding": "schnorr-64"
+                        },
+                        {
+                            "name": "sigB",
+                            "type": "signature",
+                            "encoding": "schnorr-64"
+                        }
+                    ],
+                    "asm": [
+                        "<emergencyDelay>",
+                        "OP_CHECKSEQUENCEVERIFY",
+                        "OP_DROP",
+                        "<backupPkA>",
+                        "OP_CHECKSIGVERIFY",
+                        "<backupPkB>",
+                        "OP_CHECKSIG"
+                    ]
+                }
+            ]
+        }
+    ],
+    "codeHash": "sha256:ccd6adeb35a99bc7492f4f34319ece3319abfcaf7f9dd3e9ba6c223a0a7df4c6",
+    "source": {
+        "entry": "funding_coin.ark",
+        "files": {
+            "funding_coin.ark": "pragma arkade ^0.3.0;\n\n// A deposit that pays for shard spends: purchase price, miner fees, sponsored settlements.\n// Until emergencyDelay only the operator can sign it, and it signs an outpoint once, so a\n// shard spend funded by it cannot be double-spent. The owner is a 32-byte key in packet 33.\ncontract FundingCoin(pubkey backupPkA, pubkey backupPkB, int emergencyDelay) {\n  const int OWNER_PACKET = 33;\n  const int CONFIRMATIONS = 2;\n\n  // The owner signs the whole transaction, so nobody can redirect the deposit.\n  function spend(signature ownerSig) {\n    int vin = this.activeInputIndex;\n    require(tx.version >= 2, \"bip68 version\");\n    require(tx.inputs[vin].sequence == CONFIRMATIONS, \"confirmed input\");\n    require(tx.inputs[vin].packet.has(OWNER_PACKET), \"missing owner\");\n    bytes owner = tx.inputs[vin].packet(OWNER_PACKET);\n    require(size(owner) == 32, \"owner size\");\n    require(checkSig(ownerSig, pubkey(owner)), \"owner sig\");\n  }\n\n  function emergencySweep(signature sigA, signature sigB) tapscript {\n    require(older(emergencyDelay));\n    require(checkMultisig([backupPkA, backupPkB], [sigA, sigB]));\n  }\n}\n"
+        }
+    },
+    "compiler": {
+        "name": "arkadec",
+        "version": "0.3.0",
+        "options": {
+            "optimize": true
+        }
+    },
+    "updatedAt": "2026-12-22T07:14:47.129+00:00",
+    "fingerprint": "sha256:1825b2c9dcc1bdba1aa5393bc37da0af00bd685662867559a60633e0b05889d8"
+}

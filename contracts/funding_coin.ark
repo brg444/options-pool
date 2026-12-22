@@ -1,0 +1,25 @@
+pragma arkade ^0.3.0;
+
+// A deposit that pays for shard spends: purchase price, miner fees, sponsored settlements.
+// Until emergencyDelay only the operator can sign it, and it signs an outpoint once, so a
+// shard spend funded by it cannot be double-spent. The owner is a 32-byte key in packet 33.
+contract FundingCoin(pubkey backupPkA, pubkey backupPkB, int emergencyDelay) {
+  const int OWNER_PACKET = 33;
+  const int CONFIRMATIONS = 2;
+
+  // The owner signs the whole transaction, so nobody can redirect the deposit.
+  function spend(signature ownerSig) {
+    int vin = this.activeInputIndex;
+    require(tx.version >= 2, "bip68 version");
+    require(tx.inputs[vin].sequence == CONFIRMATIONS, "confirmed input");
+    require(tx.inputs[vin].packet.has(OWNER_PACKET), "missing owner");
+    bytes owner = tx.inputs[vin].packet(OWNER_PACKET);
+    require(size(owner) == 32, "owner size");
+    require(checkSig(ownerSig, pubkey(owner)), "owner sig");
+  }
+
+  function emergencySweep(signature sigA, signature sigB) tapscript {
+    require(older(emergencyDelay));
+    require(checkMultisig([backupPkA, backupPkB], [sigA, sigB]));
+  }
+}

@@ -18,13 +18,36 @@ contract OptionShard(
   pubkey backupPkA,
   pubkey backupPkB,
   int maxSettleFeeSats,
-  int emergencyDelay
+  int emergencyDelay,
+  bytes32 fundingProgram
 ) {
   const int STATE_PACKET = 32;
   const int STATE_SIZE = 128;
+  const int CONFIRMATIONS = 2;
   // Smallest amount settle pays out. It stays above dust after the largest fee share, so a
   // settler cannot pick a fee that sweeps one side's payout to the other.
   const int MIN_PAYOUT = 350;
+
+  // The operator signs an outpoint once and never again, so a signed spend that could still be
+  // double-spent would lock the shard. Every input must therefore be a shard or a FundingCoin,
+  // which only the operator can sign. The operator does not sign conflicts, so a shard may move
+  // again before its last move confirms. A deposit or a second shard may come from a transaction
+  // the operator never signed, so BIP68 keeps the spend off the network until it has
+  // CONFIRMATIONS.
+  private function lockedInputs(int shards) {
+    int count = tx.numInputs;
+    require(tx.version >= 2, "bip68 version");
+    require(count == shards || count == shards + 1, "foreign input");
+    if (shards == 2) {
+      require(tx.inputs[0].sequence == CONFIRMATIONS, "confirmed input");
+      require(tx.inputs[1].sequence == CONFIRMATIONS, "confirmed input");
+    }
+    if (count > shards) {
+      let funding = tx.inputs[shards].script;
+      require(funding.version == 1 && funding.program == fundingProgram, "foreign input");
+      require(tx.inputs[shards].sequence == CONFIRMATIONS, "confirmed input");
+    }
+  }
 
   private function scriptBytes(ScriptPubKey spk) bytes {
     return int2bytes(spk.version, 1) + spk.program;
@@ -47,6 +70,12 @@ contract OptionShard(
     require(tx.packet(STATE_PACKET) == nextState, "next state mismatch");
   }
 
+  // A plain payment to a shard or deposit address carries no owner, so nobody could claim it.
+  private function payable(ScriptPubKey spk, ScriptPubKey shardSpk) {
+    require(spk != shardSpk, "aliases shard");
+    require(spk.program != fundingProgram, "aliases deposit");
+  }
+
   private function enforcePairPayouts(
     ScriptPubKey shardSpk,
     int firstOutIdx,
@@ -59,19 +88,19 @@ contract OptionShard(
       let outA = tx.outputs[firstOutIdx].script;
       int outAVal = tx.outputs[firstOutIdx].value;
       if (longOutSats > 0 && shortOutSats > 0) {
-        require(longScript != shardSpk, "long aliases shard");
-        require(shortScript != shardSpk, "short aliases shard");
+        payable(longScript, shardSpk);
+        payable(shortScript, shardSpk);
         require(outA == longScript && outAVal >= longOutSats, "long payout");
         let outB = tx.outputs[firstOutIdx + 1].script;
         int outBVal = tx.outputs[firstOutIdx + 1].value;
         require(outB == shortScript && outBVal >= shortOutSats, "short payout");
       }
       if (longOutSats > 0 && shortOutSats == 0) {
-        require(longScript != shardSpk, "long aliases shard");
+        payable(longScript, shardSpk);
         require(outA == longScript && outAVal >= longOutSats, "long payout");
       }
       if (longOutSats == 0 && shortOutSats > 0) {
-        require(shortScript != shardSpk, "short aliases shard");
+        payable(shortScript, shardSpk);
         require(outA == shortScript && outAVal >= shortOutSats, "short payout");
       }
     }
@@ -122,6 +151,7 @@ contract OptionShard(
     signature ownerSig
   ) {
     require(this.activeInputIndex == 0, "shard is input 0");
+    lockedInputs(1);
     require(side == 0 || side == 1, "side");
     require(minSats >= 0, "minSats");
 
@@ -134,6 +164,7 @@ contract OptionShard(
     bytes opBytes = outpointBytes(0);
 
     require(newProgram != shardSpk.program, "program aliases shard");
+    require(newProgram != fundingProgram, "program aliases deposit");
     pubkey ownerPk = pubkey(substr(state, 0, 32));
     bytes nextState = bytes(newPk) + newProgram + substr(state, 64, 64);
     if (side == 1) {
@@ -154,7 +185,7 @@ contract OptionShard(
     } else {
       require(minSats >= SeriesPayoffs.DUST, "sale dust");
       require(deadline > 0 && !checkTime(deadline), "sale expired");
-      require(sellerScript != shardSpk, "seller aliases shard");
+      payable(sellerScript, shardSpk);
       bytes32 msg = sha256(
         bytes("os/sell/v1")
           + shardBytes
@@ -177,6 +208,7 @@ contract OptionShard(
   // Splits one shard into two identically owned shards, each >= MIN_MINT.
   function split(int side, int splitSats, signature ownerSig) {
     require(this.activeInputIndex == 0, "shard is input 0");
+    lockedInputs(1);
     require(side == 0 || side == 1, "side");
 
     int locked = tx.input.current.value;
@@ -209,6 +241,7 @@ contract OptionShard(
   // Consolidates two shards with identical owners into one shard, signed by either owner.
   function merge(int side, signature ownerSig) {
     require(this.activeInputIndex == 0 || this.activeInputIndex == 1, "merge inputs");
+    lockedInputs(2);
     let shardSpk = tx.inputs[0].script;
     require(tx.inputs[1].script == shardSpk, "same series");
     require(tx.inputs[0].arkadeScriptHash == tx.inputs[1].arkadeScriptHash, "both merge");
@@ -248,6 +281,7 @@ contract OptionShard(
     signature shortSig
   ) {
     require(this.activeInputIndex == 0, "shard is input 0");
+    lockedInputs(1);
     int locked = tx.input.current.value;
     require(locked >= SeriesPayoffs.MIN_MINT && locked <= SeriesPayoffs.Q_MAX, "shard bounds");
     require(longOutSats >= 0 && shortOutSats >= 0 && longOutSats + shortOutSats <= locked, "burn split");
@@ -289,6 +323,7 @@ contract OptionShard(
     signature shortSig
   ) {
     require(this.activeInputIndex == 0 || this.activeInputIndex == 1, "netBurn inputs");
+    lockedInputs(2);
     let shardSpk = tx.inputs[0].script;
     require(tx.inputs[1].script == shardSpk, "same series");
     require(tx.inputs[0].arkadeScriptHash == tx.inputs[1].arkadeScriptHash, "both netBurn");
@@ -341,6 +376,7 @@ contract OptionShard(
     signature sig2
   ) {
     require(this.activeInputIndex == 0, "shard is input 0");
+    lockedInputs(1);
     int locked = tx.input.current.value;
     require(locked >= SeriesPayoffs.MIN_MINT && locked <= SeriesPayoffs.Q_MAX, "shard bounds");
 
@@ -387,6 +423,7 @@ contract OptionShard(
   // CSV clock refresh on L1, signed by either owner, preserving exact script, value and owners.
   function refresh(int side, signature ownerSig) {
     require(this.activeInputIndex == 0, "shard is input 0");
+    lockedInputs(1);
     bytes state = readState(0);
     let shardSpk = tx.inputs[0].script;
     require(side == 0 || side == 1, "side");

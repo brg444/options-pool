@@ -19,7 +19,7 @@ import {
     client,
     DIA_PRINTS,
     keyPair,
-    l1WalletCoin,
+    deposit,
     mintShardCoin,
     OPERATOR_EXIT_DELAY,
     ORACLES,
@@ -128,7 +128,7 @@ describe("OptionShard.transfer & fillSale", () => {
         const shard = new OptionShard(client, TERMS);
         const state = stateOf(ALICE, BOB);
         const coin = mintShardCoin(shard.contract.pkScript, 100_000n, state);
-        const feeCoin = l1WalletCoin(2_000n);
+        const feeCoin = deposit(2_000n);
         const sig = schnorr.sign(
             shard.transferDigest(coin, "long", CHARLIE.publicKey, CHARLIE.publicKey),
             ALICE.secret,
@@ -140,7 +140,7 @@ describe("OptionShard.transfer & fillSale", () => {
                 newProgram: CHARLIE.publicKey,
                 ownerSig: sig,
             })
-            .fund([feeCoin])
+            .fund(feeCoin)
             .change(p2trScript(ALICE.publicKey))
             .fee(500n);
 
@@ -153,7 +153,7 @@ describe("OptionShard.transfer & fillSale", () => {
         const shard = new OptionShard(client, TERMS);
         const state = stateOf(ALICE, BOB);
         const coin = mintShardCoin(shard.contract.pkScript, 100_000n, state);
-        const buyerCoin = l1WalletCoin(20_000n, 21);
+        const buyerCoin = deposit(20_000n, 21);
         const sellerScript = p2trScript(ALICE.publicKey);
         const deadline = expiry - 600n;
         const sellerSig = schnorr.sign(
@@ -170,7 +170,7 @@ describe("OptionShard.transfer & fillSale", () => {
                 deadline,
                 sellerSig,
             })
-            .fund([buyerCoin])
+            .fund(buyerCoin)
             .change(p2trScript(CHARLIE.publicKey))
             .fee(500n);
 
@@ -187,7 +187,7 @@ describe("OptionShard.transfer & fillSale", () => {
         const shard = new OptionShard(client, TERMS);
         const state = stateOf(ALICE, BOB);
         const coin = mintShardCoin(shard.contract.pkScript, 100_000n, state);
-        const feeCoin = l1WalletCoin(2_000n);
+        const feeCoin = deposit(2_000n);
 
         // Bob tries to sign away Alice's Long side.
         const badSig = schnorr.sign(
@@ -201,7 +201,7 @@ describe("OptionShard.transfer & fillSale", () => {
                 newProgram: BOB.publicKey,
                 ownerSig: badSig,
             })
-            .fund([feeCoin])
+            .fund(feeCoin)
             .change(STRANGER)
             .fee(500n);
         const [forgedRes] = await runOnchain(forged, shard.contract, "transfer", expiry - 1_000n);
@@ -220,7 +220,7 @@ describe("OptionShard.transfer & fillSale", () => {
                 newProgram: CHARLIE.publicKey,
                 ownerSig: aliceSigOnA,
             })
-            .fund([l1WalletCoin(2_000n)])
+            .fund(deposit(2_000n))
             .change(STRANGER)
             .fee(500n);
         const [replayRes] = await runOnchain(replayed, shard.contract, "transfer", expiry - 1_000n);
@@ -257,7 +257,7 @@ describe("OptionShard.transfer & fillSale", () => {
             ],
             [new UnknownPacket(STATE_PACKET_TYPE, encodeShardState(stateOf(CHARLIE, BOB)))],
         )
-            .fund([l1WalletCoin(20_000n, 22)])
+            .fund(deposit(20_000n, 22))
             .change(STRANGER)
             .fee(500n);
         const [underpaidRes] = await runOnchain(
@@ -275,12 +275,12 @@ describe("OptionShard.split & merge", () => {
         const shard = new OptionShard(client, TERMS);
         const state = stateOf(ALICE, BOB);
         const coin = mintShardCoin(shard.contract.pkScript, 100_000n, state);
-        const fee1 = l1WalletCoin(2_000n);
+        const fee1 = deposit(2_000n);
 
         const splitSig = schnorr.sign(shard.splitDigest(coin, "long", 40_000n), ALICE.secret);
         const splitTx = shard
             .split(coin, state, { side: "long", splitSats: 40_000n, ownerSig: splitSig })
-            .fund([fee1])
+            .fund(fee1)
             .change(p2trScript(ALICE.publicKey))
             .fee(500n)
             .build();
@@ -292,7 +292,7 @@ describe("OptionShard.split & merge", () => {
         recordTx(splitTx);
         const child0 = { txid: splitTx.id, vout: 0, value: 40_000n };
         const child1 = { txid: splitTx.id, vout: 1, value: 60_000n };
-        const fee2 = l1WalletCoin(2_000n);
+        const fee2 = deposit(2_000n);
         const mergeSpend = shard
             .merge(
                 child0,
@@ -301,7 +301,7 @@ describe("OptionShard.split & merge", () => {
                 "long",
                 schnorr.sign(shard.mergeDigest(child0, child1, "long"), ALICE.secret),
             )
-            .fund([fee2])
+            .fund(fee2)
             .change(p2trScript(ALICE.publicKey))
             .fee(500n);
         const mergeRes = await runOnchain(mergeSpend, shard.contract, "merge", expiry - 900n);
@@ -313,7 +313,7 @@ describe("OptionShard.split & merge", () => {
         const shard = new OptionShard(client, TERMS);
         const coin0 = mintShardCoin(shard.contract.pkScript, 50_000n, stateOf(ALICE, BOB));
         const coin1 = mintShardCoin(shard.contract.pkScript, 50_000n, stateOf(CHARLIE, BOB));
-        const fee = l1WalletCoin(2_000n);
+        const fee = deposit(2_000n);
         const spend = shard
             .merge(
                 coin0,
@@ -322,7 +322,7 @@ describe("OptionShard.split & merge", () => {
                 "short",
                 schnorr.sign(shard.mergeDigest(coin0, coin1, "short"), BOB.secret),
             )
-            .fund([fee])
+            .fund(fee)
             .change(STRANGER)
             .fee(500n);
         const results = await runOnchain(spend, shard.contract, "merge", expiry - 1_000n);
@@ -554,7 +554,7 @@ describe("OptionShard.settle & refresh", () => {
         const shard = new OptionShard(client, TERMS);
         const state = stateOf(ALICE, BOB);
         const coin = mintShardCoin(shard.contract.pkScript, 100_000n, state);
-        const feeCoin = l1WalletCoin(2_000n);
+        const feeCoin = deposit(2_000n);
         const spend = shard
             .refresh(
                 coin,
@@ -562,7 +562,7 @@ describe("OptionShard.settle & refresh", () => {
                 "short",
                 schnorr.sign(shard.refreshDigest(coin, "short"), BOB.secret),
             )
-            .fund([feeCoin])
+            .fund(feeCoin)
             .change(STRANGER)
             .fee(500n);
         const [res] = await runOnchain(spend, shard.contract, "refresh", expiry - 500n);

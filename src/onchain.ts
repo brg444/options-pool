@@ -9,27 +9,23 @@ import {
     UnknownPacket,
     VtxoTaprootTree,
 } from "@arkade-os/sdk";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { base64, hex } from "@scure/base";
 import { RawWitness, SigHash } from "@scure/btc-signer";
+import type { FundingInput } from "./funding";
 import { DUST_SATS } from "./payoff";
+import { CONFIRMATIONS } from "./timelock";
 
 export const STATE_PACKET_TYPE = 32;
+
+/** Input sequence without a relative timelock. */
+const NO_WAIT = 0xfffffffe;
 
 /** A Bitcoin L1 UTXO (or VTXO) spent by a covenant function. */
 export interface ShardCoin {
     txid: string;
     vout: number;
     value: bigint;
-}
-
-/** A foreign Bitcoin L1 UTXO funding collateral, purchase price, or miner fees. */
-export interface ForeignL1Input {
-    txid: string;
-    vout: number;
-    value: bigint;
-    script: Uint8Array;
-    /** Optional tapInternalKey for P2TR key-path signing. */
-    tapInternalKey?: Uint8Array;
 }
 
 export interface TxOutput {
@@ -46,12 +42,13 @@ export interface CovenantInputSpec {
 
 /**
  * Fluent L1 onchain spend builder targeting `arkd`'s `SubmitOnchainTx`.
- * Bridges multi-input covenant spends, foreign L1 funding/fee inputs, and Extension
+ * Bridges multi-input covenant spends, a `FundingCoin` paying price and fees, and Extension
  * state packets until `@arkade-os/sdk`'s `ArkadeTransactionBuilder.buildOnchain()`
  * supports them natively.
  */
 export class OnchainSpend {
-    private readonly foreignInputs: ForeignL1Input[] = [];
+    private funding?: FundingInput;
+    private confirmedShard?: boolean;
     private readonly extraOutputs: TxOutput[] = [];
     private changeScript?: Uint8Array;
     private feeSats = 0n;
@@ -61,15 +58,25 @@ export class OnchainSpend {
         readonly covenantInputs: readonly CovenantInputSpec[],
         readonly baseOutputs: readonly TxOutput[],
         readonly extraPackets: readonly ExtensionPacket[] = [],
-    ) {
-        if (covenantInputs.length === 0) {
-            throw new Error("onchain spend requires at least one covenant input");
-        }
+    ) {}
+
+    /**
+     * Pay the purchase price or miner fee from one `FundingCoin` deposit. The shard then waits for
+     * `CONFIRMATIONS` as well, unless `requireConfirmedShard(false)` is called.
+     */
+    fund(funding: FundingInput): this {
+        if (this.funding) throw new Error("a shard spend takes one funding deposit");
+        this.funding = funding;
+        return this;
     }
 
-    /** Attach foreign L1 inputs supplying purchase BTC, collateral, or miner fees. */
-    fund(inputs: readonly ForeignL1Input[]): this {
-        this.foreignInputs.push(...inputs);
+    /**
+     * Whether the shard needs `CONFIRMATIONS`. If a mint is double-spent, so is every spend built
+     * on it, and a deposit used in one stays locked until the guardians sweep it. Pass `false`
+     * only after checking that the shard descends from a confirmed mint.
+     */
+    requireConfirmedShard(required: boolean): this {
+        this.confirmedShard = required;
         return this;
     }
 
@@ -92,12 +99,28 @@ export class OnchainSpend {
         return this;
     }
 
-    /** Assemble the unsigned Bitcoin L1 version-2 PSBT ready for foreign signing + `SubmitOnchainTx`. */
+    /** Assemble the Bitcoin L1 PSBT for `SubmitOnchainTx`, with the deposit owner's signature. */
     build(): Transaction {
+        if (!this.funding) return this.assemble();
+        const { contract, sign } = this.funding;
+        const leaf = contract.vtxoScript.functionByName("spend");
+        if (!leaf) throw new Error("funding contract has no spend function");
+        const unsigned = this.assemble();
+        const digest = arkadeSighash(unsigned, this.covenantInputs.length, leaf.leafScript);
+        return this.assemble(sign(digest, unsigned));
+    }
+
+    /** Without `fundingSig` every witness is left out, as the Arkade sighash commits to it. */
+    private assemble(fundingSig?: Uint8Array): Transaction {
+        const inputs: CovenantInputSpec[] = [...this.covenantInputs];
+        if (this.funding) {
+            const { contract, coin } = this.funding;
+            inputs.push({ contract, fn: "spend", args: [fundingSig ?? new Uint8Array(64)], coin });
+        }
+        if (inputs.length === 0) throw new Error("onchain spend requires a covenant input");
+        const masked = this.funding !== undefined && fundingSig === undefined;
         const outputs: TxOutput[] = [...this.baseOutputs, ...this.extraOutputs];
-        const totalIn =
-            this.covenantInputs.reduce((sum, i) => sum + i.coin.value, 0n) +
-            this.foreignInputs.reduce((sum, i) => sum + i.value, 0n);
+        const totalIn = inputs.reduce((sum, i) => sum + i.coin.value, 0n);
         const totalOut = outputs.reduce((sum, o) => sum + o.amount, 0n);
         const surplus = totalIn - totalOut - this.feeSats;
         if (surplus < 0n) {
@@ -115,10 +138,18 @@ export class OnchainSpend {
             outputs.push({ script: this.changeScript, amount: surplus });
         }
 
-        const tx = new Transaction({ version: 2, allowUnknownOutputs: true });
-        const emulatorEntries: { vin: number; script: Uint8Array; witness: Uint8Array }[] = [];
+        // A plain payment there has no state or owner packet, so nobody could spend it.
+        const own = new Set(inputs.map(({ contract }) => hex.encode(contract.pkScript)));
+        for (const { script } of outputs.slice(this.baseOutputs.length)) {
+            if (own.has(hex.encode(script))) throw new Error("output pays a contract address");
+        }
 
-        this.covenantInputs.forEach(({ contract, fn: fnName, args, coin }, vin) => {
+        const shards = this.covenantInputs.length;
+        const shardWaits = (this.confirmedShard ?? this.funding !== undefined) || shards > 1;
+        const tx = new Transaction({ version: 2, allowUnknownOutputs: true });
+        const emulatorEntries: { vin: number; script: Uint8Array; witness?: Uint8Array }[] = [];
+
+        inputs.forEach(({ contract, fn: fnName, args, coin }, vin) => {
             const unlockFn = contract.unlock[fnName];
             if (!unlockFn) throw new Error(`unknown contract function: ${fnName}`);
             const unlocker = args.length > 0 ? unlockFn({ arkadeScript: [...args] }) : unlockFn();
@@ -133,6 +164,7 @@ export class OnchainSpend {
             tx.addInput({
                 txid: hex.decode(coin.txid),
                 index: coin.vout,
+                sequence: vin >= shards || shardWaits ? CONFIRMATIONS : NO_WAIT,
                 witnessUtxo: { script: contract.pkScript, amount: coin.value },
                 tapLeafScript: [leaf.tapLeafScript],
                 sighashType: SigHash.DEFAULT,
@@ -143,18 +175,9 @@ export class OnchainSpend {
             emulatorEntries.push({
                 vin,
                 script: leaf.arkadeScript,
-                witness: RawWitness.encode(stack),
+                ...(masked ? {} : { witness: RawWitness.encode(stack) }),
             });
         });
-
-        for (const foreign of this.foreignInputs) {
-            tx.addInput({
-                txid: hex.decode(foreign.txid),
-                index: foreign.vout,
-                witnessUtxo: { script: foreign.script, amount: foreign.value },
-                ...(foreign.tapInternalKey ? { tapInternalKey: foreign.tapInternalKey } : {}),
-            });
-        }
 
         for (const out of outputs) {
             tx.addOutput({ script: out.script, amount: out.amount });
@@ -169,13 +192,8 @@ export class OnchainSpend {
         return tx;
     }
 
-    /**
-     * Build, optionally sign foreign L1 inputs with `signForeign`, and submit to `arkd`'s
-     * `SubmitOnchainTx` (`cosignOnchainTx`) RPC.
-     */
-    async send(
-        signForeign?: (psbt: Transaction) => Promise<Transaction> | Transaction,
-    ): Promise<string> {
+    /** Build and submit to `arkd`'s `SubmitOnchainTx` (`cosignOnchainTx`) RPC. */
+    async send(): Promise<string> {
         const provider = (
             this.client as unknown as {
                 arkProvider?: { cosignOnchainTx?: (psbtBase64: string) => Promise<string> };
@@ -184,9 +202,7 @@ export class OnchainSpend {
         if (!provider?.cosignOnchainTx) {
             throw new Error("Arkade client lacks arkProvider.cosignOnchainTx (SubmitOnchainTx)");
         }
-        let psbt = this.build();
-        if (signForeign) psbt = await signForeign(psbt);
-        return provider.cosignOnchainTx(base64.encode(psbt.toPSBT()));
+        return provider.cosignOnchainTx(base64.encode(this.build().toPSBT()));
     }
 }
 
@@ -205,4 +221,69 @@ export function encodeShardMintOutputs(
 
 export function statePacket(stateBytes: Uint8Array): UnknownPacket {
     return new UnknownPacket(STATE_PACKET_TYPE, stateBytes);
+}
+
+/**
+ * The digest `checkSig` verifies inside an Arkade Script: BIP342's SIGHASH_DEFAULT message over
+ * the transaction with every Emulator packet witness removed, under Arkade's own tag.
+ */
+function arkadeSighash(masked: Transaction, vin: number, leafScript: Uint8Array): Uint8Array {
+    const prevouts: Uint8Array[] = [];
+    const amounts: Uint8Array[] = [];
+    const scripts: Uint8Array[] = [];
+    const sequences: Uint8Array[] = [];
+    for (let i = 0; i < masked.inputsLength; i++) {
+        const { txid, index, sequence, witnessUtxo } = masked.getInput(i);
+        if (!txid || index === undefined || sequence === undefined || !witnessUtxo) {
+            throw new Error(`incomplete input ${i}`);
+        }
+        prevouts.push(Uint8Array.from(txid).reverse(), le(BigInt(index), 4));
+        amounts.push(le(witnessUtxo.amount, 8));
+        scripts.push(varBytes(witnessUtxo.script));
+        sequences.push(le(BigInt(sequence), 4));
+    }
+    const outputs: Uint8Array[] = [];
+    for (let i = 0; i < masked.outputsLength; i++) {
+        const { amount, script } = masked.getOutput(i);
+        if (amount === undefined || !script) throw new Error(`incomplete output ${i}`);
+        outputs.push(le(amount, 8), varBytes(script));
+    }
+    const tag = sha256(new TextEncoder().encode("ArkadeTapSighash"));
+    const leafTag = sha256(new TextEncoder().encode("TapLeaf"));
+    const leafHash = hashAll([leafTag, leafTag, Uint8Array.of(0xc0), varBytes(leafScript)]);
+    return hashAll([
+        tag,
+        tag,
+        Uint8Array.of(0, SigHash.DEFAULT),
+        le(BigInt(masked.version), 4),
+        le(BigInt(masked.lockTime), 4),
+        hashAll(prevouts),
+        hashAll(amounts),
+        hashAll(scripts),
+        hashAll(sequences),
+        hashAll(outputs),
+        Uint8Array.of(2),
+        le(BigInt(vin), 4),
+        leafHash,
+        Uint8Array.of(0),
+        le(0xffffffffn, 4),
+    ]);
+}
+
+function hashAll(parts: readonly Uint8Array[]): Uint8Array {
+    const hash = sha256.create();
+    for (const part of parts) hash.update(part);
+    return hash.digest();
+}
+
+function le(n: bigint, size: number): Uint8Array {
+    return Uint8Array.from({ length: size }, (_, i) => Number((n >> BigInt(8 * i)) & 0xffn));
+}
+
+function varBytes(bytes: Uint8Array): Uint8Array {
+    const length =
+        bytes.length < 0xfd
+            ? Uint8Array.of(bytes.length)
+            : Uint8Array.of(0xfd, ...le(BigInt(bytes.length), 2));
+    return Uint8Array.from([...length, ...bytes]);
 }
