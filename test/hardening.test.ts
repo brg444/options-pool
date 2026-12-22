@@ -1,5 +1,7 @@
-import { UnknownPacket } from "@arkade-os/sdk";
+import { arkade, UnknownPacket } from "@arkade-os/sdk";
 import { schnorr } from "@noble/curves/secp256k1.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { hex } from "@scure/base";
 import { describe, expect, it } from "vitest";
 import {
     centsOf,
@@ -383,5 +385,119 @@ describe("hardening", () => {
                 await failsOn(spend, "settle", SETTLE_AT, "OP_VERIFY");
             }
         });
+
+        it("C1: rejects a refresh signed by a stranger", async () => {
+            const coin = mint();
+            const sig = sign(shard.refreshDigest(coin, "long"), ATTACKER);
+            const spend = paid(shard.refresh(coin, state, "long", sig));
+            await failsOn(spend, "refresh", expiry, "OP_CHECKSIGFROMSTACK");
+        });
+
+        it("M1: rejects raising a shard's value", async () => {
+            const coin = mint();
+            const args: arkade.ArkadeNestedValue[] = [
+                0n,
+                sign(shard.refreshDigest(coin, "long"), ALICE),
+            ];
+            const spend = paid(
+                new OnchainSpend(
+                    client,
+                    [{ contract, fn: "refresh", args, coin }],
+                    [{ script: contract.pkScript, amount: coin.value + 1n }],
+                    [statePacket(state)],
+                ),
+            );
+            await failsOn(spend, "refresh", expiry, "OP_NUMEQUALVERIFY");
+        });
+
+        it("L1: rejects minting to the shard's own program", () => {
+            const alias = { ...state, longProgram: contract.pkScript.slice(2) };
+            expect(() => shard.mintOutputs(100_000n, alias)).toThrow("longProgram");
+        });
+
+        it("L1: rejects a payout program equal to the shard's own", async () => {
+            const coin = mint();
+            const newProgram = contract.pkScript.slice(2);
+            const ownerSig = sign(
+                shard.transferDigest(coin, "long", ALICE.publicKey, newProgram),
+                ALICE,
+            );
+            const spend = paid(
+                shard.transfer(coin, state, {
+                    side: "long",
+                    newPk: ALICE.publicKey,
+                    newProgram,
+                    ownerSig,
+                }),
+            );
+            await failsOn(spend, "transfer", expiry, "OP_VERIFY");
+        });
+
+        it("C1: rejects a merge signed by a stranger", async () => {
+            const [coin0, coin1] = [mint(), mint()];
+            const sig = sign(shard.mergeDigest(coin0, coin1, "long"), ATTACKER);
+            const spend = paid(shard.merge(coin0, coin1, state, "long", sig));
+            await failsOn(spend, "merge", expiry, "OP_CHECKSIGFROMSTACK");
+        });
+
+        it("M1: rejects raising the value of a transferred, merged or netBurned shard", async () => {
+            const raised = async (spend: OnchainSpend, fn: string, opcode = "OP_VERIFY") => {
+                const { covenantInputs, baseOutputs, extraPackets } = spend;
+                const [first, ...rest] = baseOutputs;
+                const outputs = [{ ...first!, amount: first!.amount + 1n }, ...rest];
+                const honest = await runOnchain(paid(spend), contract, fn, expiry);
+                expect(honest.every((r) => r.valid)).toBe(true);
+                const bad = new OnchainSpend(client, covenantInputs, outputs, extraPackets);
+                await failsOn(paid(bad), fn, expiry, opcode);
+            };
+            const [coin0, coin1] = [mint(), mint()];
+            const { publicKey: newPk } = MM;
+            const ownerSig = sign(shard.transferDigest(coin0, "long", newPk, newPk), ALICE);
+            const params = { side: "long" as const, newPk, newProgram: newPk, ownerSig };
+            await raised(shard.transfer(coin0, state, params), "transfer", "OP_NUMEQUALVERIFY");
+
+            const mergeSig = sign(shard.mergeDigest(coin0, coin1, "long"), ALICE);
+            await raised(shard.merge(coin0, coin1, state, "long", mergeSig), "merge");
+
+            const [state0, state1] = [stateOf(MM, BOB), stateOf(ALEX, MM)];
+            const [net0, net1] = [mint(state0), mint(state1)];
+            const sig = sign(
+                shard.netBurnDigest(net0, net1, 100_000n, spk(MM), 0n, spk(MM), DEADLINE),
+                MM,
+            );
+            const legs = {
+                longOutSats: 100_000n,
+                longScript: spk(MM),
+                shortOutSats: 0n,
+                shortScript: spk(MM),
+                deadline: DEADLINE,
+                longSig: sig,
+                shortSig: sig,
+            };
+            await raised(shard.netBurn(net0, state0, net1, state1, legs), "netBurn");
+        });
+
+        for (const fn of ["refresh", "merge"] as const) {
+            it(`rejects a ${fn} whose side is neither Long nor Short`, async () => {
+                const coins = fn === "merge" ? [mint(), mint()] : [mint()];
+                // The digest the contract would check, so only the side rule can refuse it.
+                const message = coins.flatMap(({ txid, vout }) => [
+                    ...hex.decode(txid).reverse(),
+                    ...[vout, 0, 0, 0],
+                ]);
+                const tag = new TextEncoder().encode(`os/${fn}/v1`);
+                const program = contract.pkScript.slice(2);
+                const digest = sha256(Uint8Array.from([...tag, 1, ...program, ...message, 2]));
+                const args = [2n, sign(digest, ALICE)];
+                const amount = coins.reduce((sum, coin) => sum + coin.value, 0n);
+                const spend = new OnchainSpend(
+                    client,
+                    coins.map((coin) => ({ contract, fn, args, coin })),
+                    [{ script: contract.pkScript, amount }],
+                    [statePacket(state)],
+                );
+                await failsOn(paid(spend), fn, expiry, "OP_VERIFY");
+            });
+        }
     });
 });

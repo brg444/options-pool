@@ -125,7 +125,10 @@ export class OptionShard {
 
     /** Outputs (`shard` + `OP_RETURN` state packet) to mint a new shard from any L1 wallet tx. */
     mintOutputs(collateralSats: bigint, state: ShardState): TxOutput[] {
+        const shardProgram = scriptProgram(this.contract.pkScript).join();
         assertValid("mint", {
+            longProgram: state.longProgram.join() !== shardProgram,
+            shortProgram: state.shortProgram.join() !== shardProgram,
             collateralSats: collateralSats >= this.minShardSats && collateralSats <= MAX_SATS,
         });
         return encodeShardMintOutputs(
@@ -226,6 +229,33 @@ export class OptionShard {
             shortOutSats,
             shortScript,
             deadline,
+        );
+    }
+
+    refreshDigest(coin: Pick<ShardCoin, "txid" | "vout">, side: Side): Uint8Array {
+        return sha256(
+            concat(
+                utf8("os/refresh/v1"),
+                scriptBytes(this.contract.pkScript),
+                outpointBytes(coin),
+                Uint8Array.of(side === "long" ? 0 : 1),
+            ),
+        );
+    }
+
+    mergeDigest(
+        coin0: Pick<ShardCoin, "txid" | "vout">,
+        coin1: Pick<ShardCoin, "txid" | "vout">,
+        side: Side,
+    ): Uint8Array {
+        return sha256(
+            concat(
+                utf8("os/merge/v1"),
+                scriptBytes(this.contract.pkScript),
+                outpointBytes(coin0),
+                outpointBytes(coin1),
+                Uint8Array.of(side === "long" ? 0 : 1),
+            ),
         );
     }
 
@@ -370,8 +400,15 @@ export class OptionShard {
         );
     }
 
-    /** Permissionlessly merge two shards with identical owners into one shard. */
-    merge(coin0: ShardCoin, coin1: ShardCoin, state: ShardState): OnchainSpend {
+    /** Merge, with either owner's signature, two shards with identical owners into one shard. */
+    merge(
+        coin0: ShardCoin,
+        coin1: ShardCoin,
+        state: ShardState,
+        side: Side,
+        ownerSig: Uint8Array,
+    ): OnchainSpend {
+        const args = [side === "long" ? 0n : 1n, ownerSig];
         const total = coin0.value + coin1.value;
         assertValid("merge", {
             coin0: coin0.value >= MIN_MINT_SATS,
@@ -381,8 +418,8 @@ export class OptionShard {
         return new OnchainSpend(
             this.client,
             [
-                { contract: this.contract, fn: "merge", args: [], coin: coin0 },
-                { contract: this.contract, fn: "merge", args: [], coin: coin1 },
+                { contract: this.contract, fn: "merge", args, coin: coin0 },
+                { contract: this.contract, fn: "merge", args, coin: coin1 },
             ],
             [{ script: this.contract.pkScript, amount: total }],
             [statePacket(encodeShardState(state))],
@@ -550,11 +587,18 @@ export class OptionShard {
         return feeSats > 0n ? spend.fee(feeSats) : spend;
     }
 
-    /** Permissionless L1 CSV clock refresh preserving exact script, value, and state packet. */
-    refresh(coin: ShardCoin, state: ShardState): OnchainSpend {
+    /** Owner-signed L1 CSV clock refresh preserving exact script, value, and state packet. */
+    refresh(coin: ShardCoin, state: ShardState, side: Side, ownerSig: Uint8Array): OnchainSpend {
         return new OnchainSpend(
             this.client,
-            [{ contract: this.contract, fn: "refresh", args: [], coin }],
+            [
+                {
+                    contract: this.contract,
+                    fn: "refresh",
+                    args: [side === "long" ? 0n : 1n, ownerSig],
+                    coin,
+                },
+            ],
             [{ script: this.contract.pkScript, amount: coin.value }],
             [statePacket(encodeShardState(state))],
         );

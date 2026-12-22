@@ -133,6 +133,7 @@ contract OptionShard(
     bytes shardBytes = scriptBytes(shardSpk);
     bytes opBytes = outpointBytes(0);
 
+    require(newProgram != shardSpk.program, "program aliases shard");
     pubkey ownerPk = pubkey(substr(state, 0, 32));
     bytes nextState = bytes(newPk) + newProgram + substr(state, 64, 64);
     if (side == 1) {
@@ -169,7 +170,7 @@ contract OptionShard(
     }
 
     require(tx.outputs[0].script == shardSpk, "shard script");
-    require(tx.outputs[0].value >= locked, "shard value");
+    require(tx.outputs[0].value == locked, "shard value");
     writeState(nextState);
   }
 
@@ -205,8 +206,8 @@ contract OptionShard(
     writeState(state);
   }
 
-  // Consolidates two shards with identical owners into one shard.
-  function merge() {
+  // Consolidates two shards with identical owners into one shard, signed by either owner.
+  function merge(int side, signature ownerSig) {
     require(this.activeInputIndex == 0 || this.activeInputIndex == 1, "merge inputs");
     let shardSpk = tx.inputs[0].script;
     require(tx.inputs[1].script == shardSpk, "same series");
@@ -215,6 +216,15 @@ contract OptionShard(
     bytes state0 = readState(0);
     bytes state1 = readState(1);
     require(state0 == state1, "same owners");
+    pubkey ownerPk = pubkey(substr(state0, 0, 32));
+    require(side == 0 || side == 1, "side");
+    if (side == 1) {
+      ownerPk = pubkey(substr(state0, 64, 32));
+    }
+    bytes32 msg = sha256(
+      bytes("os/merge/v1") + scriptBytes(shardSpk) + outpointBytes(0) + outpointBytes(1) + int2bytes(side, 1)
+    );
+    require(checkSigFromStack(ownerSig, ownerPk, msg), "owner sig");
 
     int q0 = tx.inputs[0].value;
     int q1 = tx.inputs[1].value;
@@ -222,7 +232,7 @@ contract OptionShard(
     int total = q0 + q1;
     require(total <= SeriesPayoffs.Q_MAX, "merge cap");
 
-    require(tx.outputs[0].script == shardSpk && tx.outputs[0].value >= total, "merged shard");
+    require(tx.outputs[0].script == shardSpk && tx.outputs[0].value == total, "merged shard");
     writeState(state0);
   }
 
@@ -311,7 +321,7 @@ contract OptionShard(
     require(checkSigFromStack(shortSig, shortPk1, msg), "short1 sig");
 
     bytes nextState = substr(state1, 0, 64) + substr(state0, 64, 64);
-    require(tx.outputs[0].script == shardSpk && tx.outputs[0].value >= q0, "surviving shard");
+    require(tx.outputs[0].script == shardSpk && tx.outputs[0].value == q0, "surviving shard");
     writeState(nextState);
 
     enforcePairPayouts(shardSpk, 1, longOutSats, longScript, shortOutSats, shortScript);
@@ -374,12 +384,22 @@ contract OptionShard(
     }
   }
 
-  // Permissionless CSV clock refresh on L1 preserving exact script, value and owners.
-  function refresh() {
+  // CSV clock refresh on L1, signed by either owner, preserving exact script, value and owners.
+  function refresh(int side, signature ownerSig) {
     require(this.activeInputIndex == 0, "shard is input 0");
     bytes state = readState(0);
-    require(tx.outputs[0].script == tx.inputs[0].script, "shard script");
-    require(tx.outputs[0].value >= tx.input.current.value, "shard value");
+    let shardSpk = tx.inputs[0].script;
+    require(side == 0 || side == 1, "side");
+    pubkey ownerPk = pubkey(substr(state, 0, 32));
+    if (side == 1) {
+      ownerPk = pubkey(substr(state, 64, 32));
+    }
+    bytes32 msg = sha256(
+      bytes("os/refresh/v1") + scriptBytes(shardSpk) + outpointBytes(0) + int2bytes(side, 1)
+    );
+    require(checkSigFromStack(ownerSig, ownerPk, msg), "owner sig");
+    require(tx.outputs[0].script == shardSpk, "shard script");
+    require(tx.outputs[0].value == tx.input.current.value, "shard value");
     writeState(state);
   }
 

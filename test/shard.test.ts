@@ -294,7 +294,13 @@ describe("OptionShard.split & merge", () => {
         const child1 = { txid: splitTx.id, vout: 1, value: 60_000n };
         const fee2 = l1WalletCoin(2_000n);
         const mergeSpend = shard
-            .merge(child0, child1, state)
+            .merge(
+                child0,
+                child1,
+                state,
+                "long",
+                schnorr.sign(shard.mergeDigest(child0, child1, "long"), ALICE.secret),
+            )
             .fund([fee2])
             .change(p2trScript(ALICE.publicKey))
             .fee(500n);
@@ -309,7 +315,13 @@ describe("OptionShard.split & merge", () => {
         const coin1 = mintShardCoin(shard.contract.pkScript, 50_000n, stateOf(CHARLIE, BOB));
         const fee = l1WalletCoin(2_000n);
         const spend = shard
-            .merge(coin0, coin1, stateOf(ALICE, BOB))
+            .merge(
+                coin0,
+                coin1,
+                stateOf(ALICE, BOB),
+                "short",
+                schnorr.sign(shard.mergeDigest(coin0, coin1, "short"), BOB.secret),
+            )
             .fund([fee])
             .change(STRANGER)
             .fee(500n);
@@ -538,12 +550,21 @@ describe("OptionShard.settle & refresh", () => {
         }
     });
 
-    it("refreshes a shard CSV clock permissionlessly while preserving value and state", async () => {
+    it("refreshes a shard CSV clock with one owner signature while preserving value and state", async () => {
         const shard = new OptionShard(client, TERMS);
         const state = stateOf(ALICE, BOB);
         const coin = mintShardCoin(shard.contract.pkScript, 100_000n, state);
         const feeCoin = l1WalletCoin(2_000n);
-        const spend = shard.refresh(coin, state).fund([feeCoin]).change(STRANGER).fee(500n);
+        const spend = shard
+            .refresh(
+                coin,
+                state,
+                "short",
+                schnorr.sign(shard.refreshDigest(coin, "short"), BOB.secret),
+            )
+            .fund([feeCoin])
+            .change(STRANGER)
+            .fee(500n);
         const [res] = await runOnchain(spend, shard.contract, "refresh", expiry - 500n);
         expect(res.error).toBeUndefined();
         expect(res.valid).toBe(true);
