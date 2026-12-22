@@ -16,6 +16,7 @@ import {
     assertPayoffTerms,
     assertValid,
     DUST_SATS,
+    isValidXOnlyPubkey,
     MAX_SATS,
     MAX_SETTLE_FEE_SATS,
     MIN_MINT_SATS,
@@ -56,10 +57,10 @@ export const SHARD_STATE_SIZE = 128;
 
 export function encodeShardState(state: ShardState): Uint8Array {
     assertValid("shard state", {
-        longPk: state.longPk.length === 32,
-        longProgram: state.longProgram.length === 32,
-        shortPk: state.shortPk.length === 32,
-        shortProgram: state.shortProgram.length === 32,
+        longPk: isValidXOnlyPubkey(state.longPk),
+        longProgram: isValidXOnlyPubkey(state.longProgram),
+        shortPk: isValidXOnlyPubkey(state.shortPk),
+        shortProgram: isValidXOnlyPubkey(state.shortProgram),
     });
     const out = new Uint8Array(SHARD_STATE_SIZE);
     out.set(state.longPk, 0);
@@ -84,7 +85,7 @@ export function decodeShardState(bytes: Uint8Array): ShardState {
 }
 
 export function p2trScript(program: Uint8Array): Uint8Array {
-    if (program.length !== 32) throw new Error("expected 32-byte P2TR program");
+    if (!isValidXOnlyPubkey(program)) throw new Error("expected valid 32-byte x-only P2TR key");
     return Uint8Array.from([0x51, 0x20, ...program]);
 }
 
@@ -92,7 +93,9 @@ export function scriptProgram(script: Uint8Array): Uint8Array {
     if (script.length !== 34 || script[0] !== 0x51 || script[1] !== 0x20) {
         throw new Error("expected a P2TR output script");
     }
-    return script.slice(2);
+    const program = script.slice(2);
+    if (!isValidXOnlyPubkey(program)) throw new Error("expected valid 32-byte x-only P2TR key");
+    return program;
 }
 
 /**
@@ -749,8 +752,8 @@ function assertTerms(client: arkade.Arkade, terms: ShardTerms): void {
     const allKeys = [...terms.oraclePks, ...terms.backupPks];
     assertValid("shard terms", {
         expiry: terms.expiry > 1_800n && terms.expiry % 300n === 0n,
-        oraclePks: distinct(terms.oraclePks),
-        backupPks: distinct(terms.backupPks),
+        oraclePks: terms.oraclePks.every(isValidXOnlyPubkey) && distinct(terms.oraclePks),
+        backupPks: terms.backupPks.every(isValidXOnlyPubkey) && distinct(terms.backupPks),
         distinctRoles: distinct(allKeys),
         maxSettleFeeSats:
             terms.maxSettleFeeSats >= 0n && terms.maxSettleFeeSats <= MAX_SETTLE_FEE_SATS,

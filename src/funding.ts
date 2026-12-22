@@ -2,7 +2,7 @@ import { arkade, Extension, type Transaction, UnknownPacket } from "@arkade-os/s
 import { hex } from "@scure/base";
 import artifact from "./artifacts/FundingCoin.json";
 import { OnchainSpend, type ShardCoin, type TxOutput } from "./onchain";
-import { assertValid, DUST_SATS } from "./payoff";
+import { assertValid, DUST_SATS, isValidXOnlyPubkey } from "./payoff";
 import {
     assertBoardingDelay,
     assertCsvDelay,
@@ -38,8 +38,8 @@ export class FundingCoin {
         const operatorDelay = client.operatorExitDelay;
         assertValid("deposit terms", {
             backupPks:
-                backupPkA.length === 32 &&
-                backupPkB.length === 32 &&
+                isValidXOnlyPubkey(backupPkA) &&
+                isValidXOnlyPubkey(backupPkB) &&
                 backupPkA.join() !== backupPkB.join(),
             emergencyDelaySeconds:
                 operatorDelay !== undefined && terms.emergencyDelaySeconds >= operatorDelay,
@@ -74,7 +74,7 @@ export class FundingCoin {
      * owner of every deposit in its transaction, so never batch deposits of different owners.
      */
     depositOutputs(sats: bigint, ownerPk: Uint8Array): TxOutput[] {
-        assertValid("deposit", { ownerPk: ownerPk.length === 32, sats: sats > DUST_SATS });
+        assertValid("deposit", { ownerPk: isValidXOnlyPubkey(ownerPk), sats: sats > DUST_SATS });
         const ext = Extension.create([new UnknownPacket(OWNER_PACKET_TYPE, ownerPk)]).txOut();
         return [
             { script: this.contract.pkScript, amount: sats },

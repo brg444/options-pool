@@ -1,33 +1,67 @@
-# UTXO-Native Pooled Options Design (`OptionShard`)
+# UTXO-Native Pooled Options Design (`OptionShard` + `FundingCoin`)
 
-This specification defines a UTXO-native pooled options contract for Bitcoin L1 via `arkd`'s
-`SubmitOnchainTx` (`EmulateOnchainTx`) — with no VTXOs, no offchain Arkade Asset ledger, no
-VTXO batch renewals, no operator batch liquidity lockup, and no singleton L1 mempool pinning.
+This specification documents the Bitcoin L1 sharded pooled options protocol built on unmodified
+`arkd` v0.9.29 (`SubmitOnchainTx`). It does **not** use offchain VTXOs or Arkade Assets.
 
-## 1. Team Design Spec Sheet
+## 1. Trust Model, Operational Rules, and Known Limits
 
-| Dimension | Decision | Rationale |
-| --- | --- | --- |
-| **Settlement layer** | Bitcoin L1 UTXOs (`SubmitOnchainTx`), dual-layer compatible with VTXOs | Avoids locking Arkade operator batch liquidity across multi-week tenors and eliminates VTXO epoch renewals (`reboard`) |
-| **Payoff scope** | 2 kinds (`SeriesKind.Call = 0`, `SeriesKind.Put = 1`) covering Covered Call / Capped Call and Limited Put / Put Spread | Covers the 3 core products (*Earn Upside*, *Earn Downside*, *Protect*) without unused exotic payoffs |
-| **Pooling model** | Sharded self-collateralized UTXOs (`OptionShard`) with cross-shard `netBurn` | Gives independent transferability + cross-counterparty collateral release without waiting for unreleased onchain Arkade Assets and without singleton L1 mempool pinning |
-| **Oracle model** | Stateless `checkSigFromStack` DIA EIP-712 print + 2-of-3 oracle quorum (upgradeable to `@arkade-os/spellbook/lib/dia.ark` keyring) | Zero onchain beacon tx fees and zero shared beacon contention |
-| **Unilateral exit** | Deferred to v2; v1 uses 2-of-2 guardian `emergencySweep` (`older(emergencyDelay)`) | Keeps Taproot tree static across transfers while preserving L1 escape if the signer halts |
-| **L1 miner fees** | Paid by foreign L1 funding inputs on interactive ops, or bounded by `maxSettleFeeSats` on permissionless `settle()` | Prevents keeper fee-skimming while allowing 1-input permissionless L1 settlement |
+1. **Operator and guardian custody boundary (no unilateral owner exit):**
+   - Every normal spend (`transfer`, `fillSale`, `split`, `merge`, `burn`, `netBurn`, `settle`,
+     `settleFallback`, `refresh`, and `FundingCoin.spend`) requires the Arkade operator (`arkd`)
+     to co-sign after verifying the Arkade Script.
+   - If the operator stops signing, the **two backup guardians (`backupPkA`, `backupPkB`)** can
+     sweep any shard or deposit after `emergencyDelaySeconds` via the Bitcoin Tapscript
+     `emergencySweep` leaf (`older(emergencyDelay)` + 2-of-2 `checkMultisig`).
+   - **Shard and deposit owners have no unilateral L1 exit of their own.**
+   - `emergencyDelaySeconds` must be a valid BIP-68 time-encoded multiple of 512 seconds (at most
+     `65,535 * 512 = 33,553,920` seconds) and at least the operator's advertised
+     `boardingExitDelay` (checked by `OptionShard.create()` and `FundingCoin.create()`).
 
-### Architecture Comparison
+2. **Bitcoin L1 only & `FundingCoin` 2-confirmation lock (`CONFIRMATIONS = 2`):**
+   - `arkd` signs an outpoint once and refuses to sign any conflicting spend. If a spend included
+     an ordinary wallet input that could be double-spent via RBF before confirmation, the shard
+     would stay locked until `emergencyDelaySeconds`.
+   - Every shard spend therefore accepts **only** `OptionShard` inputs plus at most one
+     `FundingCoin` deposit (`fundingProgram`), which only the operator can sign before
+     `emergencyDelaySeconds`.
+   - `FundingCoin` deposits, both shards of `merge` and `netBurn`, and all settlements wait **2
+     confirmations** (BIP-68 `sequence == 2`, `tx.version >= 2`). Settlements always wait 2
+     confirmations on the shard because Bitcoin TRUC (`tx.version == 3`) cannot spend an
+     unconfirmed version-2 parent.
+   - Any deposit-funded spend waits 2 confirmations on the shard by default in the SDK so a
+     cancelled unconfirmed mint cannot trap the deposit; callers who have verified confirmed mint
+     ancestry may call `.requireConfirmedShard(false)` to chain back-to-back moves.
+   - **Reorg caveat:** a Bitcoin reorganization deeper than 2 blocks can still invalidate a
+     confirmed mint or deposit ancestor, locking affected outpoints until guardian recovery.
 
-| Property | Fixed Bilateral UTXO | **Sharded Pool (`OptionShard`)** | VTXO Tokenized Series | Singleton Merkle L1 |
-| --- | --- | --- | --- | --- |
-| Ships on released `arkd` today | Yes | **Yes** | Yes (offchain) | Yes (custom PSBT) |
-| Zero operator batch liquidity lockup | Yes | **Yes** | No | Yes |
-| Zero VTXO renewals (`reboard`) | Yes | **Yes** | No | Yes |
-| Independent Long/Short transfer & sale | No | **Yes** | Yes | Yes |
-| Cross-MM collateral netting (`netBurn`) | No | **Yes** | Yes | Yes |
-| Immune to L1 mempool pinning | Yes | **Yes** | N/A | No (25-tx chain limit) |
-| Zero full-history replay | Yes | **Yes** | Needs genesis audit | No |
+3. **Mempool pinning & P2A fee bumping:**
+   - **Shards are not immune to pinning.** An owner can stack low-fee `refresh`/`transfer` moves
+     (up to Bitcoin Core's 25-ancestor/descendant limit) to delay the other side. Delaying
+     settlement cannot change the DIA fixing price or payout split, though it can delay liquidity.
+   - Every SDK spend includes a **240-sat Pay-to-Anchor (P2A) output** (`51024e73`) by default so
+     either owner can CPFP-bump a stuck transaction without the operator. Settlements enforce
+     `tx.version == 3` (TRUC) and the exact 240-sat P2A anchor at `outputs[payouts]` in the
+     contract itself.
 
-## 2. State Model
+4. **Deadlines limit signing, not confirmation:**
+   - Deadlines on `fillSale`, `burn`, and `netBurn` are enforced via `OP_CHECKTIME` when `arkd`
+     runs the emulator. Once `arkd` signs before `deadline`, Bitcoin can confirm the transaction
+     after `deadline`.
+
+5. **Apps must persist every signed transaction:**
+   - `arkd`'s `SubmitOnchainTx` returns only the txid and never re-signs a spent outpoint. If a
+     transaction is evicted or expires from Bitcoin mempools (default 14 days) and nobody saved its
+     signed raw transaction hex to rebroadcast, recovery requires the 2-of-2 guardians after
+     `emergencyDelaySeconds`.
+
+6. **Deposit withdrawal & single-owner deposit transactions:**
+   - Withdraw an unused deposit (after 2 confirmations) with:
+     `funding.withdraw(coin, sign).change(toScript).fee(feeSats)`
+   - Owner packet `33` (`OWNER_PACKET_TYPE`) is transaction-scoped (one 32-byte x-only pubkey per
+     transaction). **Never batch deposits of different owners into one transaction** — every
+     `FundingCoin` output in that transaction would belong to the single key in packet `33`.
+
+## 2. Parameters & State Model
 
 Every series derives one P2TR address from immutable constructor parameters:
 
@@ -36,70 +70,51 @@ OptionShard(
   kind,               // 0 = Call / Capped Call, 1 = Inverse Put / Put Spread
   strikeCents,        // primary strike K1 in USD cents
   limitCents,         // optional cap/floor K2 in USD cents (0 = uncapped/unlimited)
-  expiry,             // Unix seconds aligned to 5-minute DIA grid
-  oraclePk,           // Oracle 0
+  expiry,             // Unix seconds aligned to 5-minute DIA grid (> 1800)
+  oraclePk,           // Oracle 0 (distinct valid BIP-340 x-only pubkey)
   oracleB,            // Oracle 1
-  oracleC,            // Oracle 2 (2-of-3 quorum)
+  oracleC,            // Oracle 2 (2-of-3 normal quorum, 3-of-3 fallback)
   backupPkA,          // Guardian A
   backupPkB,          // Guardian B
-  maxSettleFeeSats,   // Max sats deductible for miner fee on permissionless settle()
-  emergencyDelay      // BIP68 CSV sequence (>= BoardingExitDelay)
+  maxSettleFeeSats,   // <= 5,000 sats (refused above 5,000 by constructor)
+  emergencyDelay,     // BIP-68 CSV sequence (>= operator boardingExitDelay)
+  fundingProgram      // 32-byte P2TR program of the companion FundingCoin contract
 )
 ```
 
-Each live shard UTXO carries `Q` sats (`MIN_MINT <= Q <= Q_MAX`) and commits to its two
-owners in **Extension Packet `32`** (`STATE_PACKET = 32`, **128 bytes**):
+Each live shard UTXO holds `Q` sats (`100,000 <= Q <= 1,000,000,000`, i.e., `MIN_MINT_SATS` to
+`MAX_SATS`) and commits to its owners in **Extension Packet `32`** (`128` bytes):
 
 | Offset | Size | Field | Purpose |
 | --- | --- | --- | --- |
-| 0 | 32 | `longPk` | x-only pubkey authorizing Long transfer, sell, split, burn, `netBurn` |
-| 32 | 32 | `longProgram` | 32-byte P2TR output key receiving Long settlement payout |
-| 64 | 32 | `shortPk` | x-only pubkey authorizing Short transfer, sell, split, burn, `netBurn` |
-| 96 | 32 | `shortProgram` | 32-byte P2TR output key receiving Short settlement payout |
+| 0 | 32 | `longPk` | x-only pubkey authorizing Long ops (`transfer`, `fillSale`, `split`, `merge`, `burn`, `netBurn`, `refresh`) |
+| 32 | 32 | `longProgram` | 32-byte P2TR x-only key receiving Long settlement payout |
+| 64 | 32 | `shortPk` | x-only pubkey authorizing Short ops |
+| 96 | 32 | `shortProgram` | 32-byte P2TR x-only key receiving Short settlement payout |
 
-### Minting (Zero Genesis Ceremony)
+## 3. Spend Paths & Contract Invariants
 
-Because every shard holds its own real `Q` Bitcoin satoshis on L1, **minting requires no
-genesis transaction and no covenant spend**: any Bitcoin L1 transaction that sends `Q` sats
-(`>= 10,000`) to `OptionShard`'s P2TR address with a valid 128-byte packet `32` creates a
-solvent, fungible shard.
-
-## 3. Spend Paths & Security Invariants
-
-All owner signatures use BIP-340 `checkSigFromStack` bound to `(domainTag, shardScript, outpoint, ...)`
-where `outpoint = txid (32B LE) || vout (4B LE)` from `OP_INSPECTINPUTOUTPOINT`. Binding the
-input outpoint prevents replay across shards and after splits/transfers while avoiding custom
-`ArkadeTapSighash` computation.
-
-| Function | Inputs | Outputs | Invariants |
+| Function | Tx Version | Inputs | Key Invariants |
 | --- | --- | --- | --- |
-| `transfer` | `vin 0`: shard (+ optional buyer L1 inputs if selling) | `vout 0`: continuing shard (`>= Q`), `vout 1`: seller BTC payout (if `minSats > 0`) | Updates only the signing side's `(pk, program)` in packet `32`. `minSats == 0` binds `newPk/newProgram`; `minSats > 0` binds open sell offer `(minSats, sellerScript, deadline)` |
-| `split` | `vin 0`: shard (+ optional fee input) | `vout 0`: shard (`splitSats`), `vout 1`: shard (`Q - splitSats`) | Both outputs `>= MIN_MINT` (`10,000` sats), sum exact `== Q`, packet `32` preserved unchanged so both child shards inherit identical owners |
-| `merge` | `vin 0`, `vin 1`: two identical-owner shards (+ optional fee input) | `vout 0`: merged shard (`>= Q0 + Q1`) | Enforces `inputs[0].script == inputs[1].script`, `inputs[0].arkadeScriptHash == inputs[1].arkadeScriptHash`, `state0 == state1`, `Q0 + Q1 <= Q_MAX` |
-| `burn` | `vin 0`: shard | `vout 0` (+ `vout 1`): Long/Short payouts (`longOut + shortOut <= Q`) | Oracle-free anytime exit signed by both `longPk` and `shortPk`; `Q - (longOut + shortOut)` may cover L1 miner fee |
-| `netBurn` | `vin 0`: Shard 0 `(Long0, Short0, Q)`, `vin 1`: Shard 1 `(Long1, Short1, Q)` | `vout 0`: surviving shard `(Long1, Short0, Q)`, `vout 1` (+ `vout 2`): released `Q` sats | Enforces `inputs[0].script == inputs[1].script`, `inputs[0].arkadeScriptHash == inputs[1].arkadeScriptHash`, `Q0 == Q1`, `longSig` from `Long0` and `shortSig` from `Short1`. Surviving owners `(Long1, Short0)` remain 100% backed without coming online |
-| `settle` | `vin 0`: shard (+ optional fee input) | `vout 0` (+ `vout 1`): `longPayoff` / `shortPayoff` to `longProgram` / `shortProgram` | Permissionless at `expiry + 60` with DIA print + 2-of-3 oracle quorum. Deducts at most `maxSettleFeeSats` proportionally; sub-dust payouts (`<= 330` sats) fold into the surviving side |
-| `refresh` | `vin 0`: shard (+ fee input) | `vout 0`: identical shard (`>= Q`, identical packet `32`) | Permissionless CSV clock reset before `emergencyDelay` matures |
-| `emergencySweep` | Tapscript L1 | Arbitrary | `older(emergencyDelay)` + 2-of-2 `backupPkA + backupPkB` |
+| `transfer` (`minSats == 0`) | 2 | shard (+ optional `FundingCoin`) | `ownerSig` on `os/transfer/v1`, `newProgram` aliases neither `shardSpk` nor `fundingProgram`, continuing shard `== Q` |
+| `transfer` (`minSats > 0`, `fillSale`) | 2 | shard (+ `FundingCoin`) | `sellerSig` on `os/sell/v1` with `deadline`, `minSats >= 330`, `sellerScript` aliases neither shard nor deposit, `outputs[1] >= minSats`, shard `== Q` |
+| `split` | 2 | shard (+ optional `FundingCoin`) | `ownerSig` on `os/split/v1`, both child shards `>= max(100_000, maxSettleFeeSats * 20)`, sum `== Q`, state unchanged |
+| `merge` | 2 | 2 shards (both `seq == 2`) (+ optional `FundingCoin`) | `ownerSig` on `os/merge/v1`, same series & `arkadeScriptHash`, identical state, merged shard `== Q0 + Q1 <= Q_MAX` |
+| `burn` | 2 | shard (+ optional `FundingCoin`) | Both `longPk` and `shortPk` sign joint `os/burn/v2` with `deadline`; payouts alias neither shard nor deposit |
+| `netBurn` | 2 | 2 shards (both `seq == 2`, `Q0 == Q1`) (+ optional `FundingCoin`) | `longPk0` and `shortPk1` sign joint `os/netburn/v2` with `deadline`; surviving shard `(Long1, Short0, Q0)` preserved without offline owners |
+| `settle` | **3 (TRUC)** | shard (`seq == 2` in SDK) (+ optional `FundingCoin`) | Permissionless from `expiry + 60` with DIA print + 2-of-3 quorum; exact 240-sat P2A anchor at `outputs[payouts]`; proportional fee sharing in 1-input mode (`240 <= fee <= min(maxSettleFeeSats, Q/20)`); full payouts in sponsored mode; `< 350` sats owed sweeps to the other side |
+| `settleFallback` | **3 (TRUC)** | shard (`seq == 2` in SDK) (+ optional `FundingCoin`) | Permissionless from `expiry + 86400` with all 3 oracle signatures on `fallbackFixingDigest(expiry, priceCents)`. **The contract cannot know whether a DIA print exists:** the 24 hours give the normal path time, and the oracles must sign only when no DIA print exists. Shares `enforceSettlement` with `settle` so payouts are identical |
+| `refresh` | 2 | shard (+ optional `FundingCoin`) | `ownerSig` on `os/refresh/v1`, preserves exact `shardSpk`, `Q`, and packet `32` |
+| `emergencySweep` | Tapscript | shard or deposit | `older(emergencyDelay)` + 2-of-2 `backupPkA + backupPkB` (no operator) |
+| `FundingCoin.spend` | 2 or 3 | deposit (`seq == 2`) | `tx.version >= 2`, `sequence == 2`, 32-byte `owner` in packet `33`, `checkSig(ownerSig, owner)` over full witness-masked tx (`ArkadeTapSighash`) |
 
-### Cross-Input Anti-Aliasing Proof
+## 4. SDK Composition (`OnchainSpend`)
 
-- Single-shard functions (`transfer`, `split`, `burn`, `settle`, `refresh`) require
-  `this.activeInputIndex == 0`.
-- Two-shard functions (`merge`, `netBurn`) allow `activeInputIndex` in `{0, 1}` AND require
-  `tx.inputs[0].arkadeScriptHash == tx.inputs[1].arkadeScriptHash`.
-- Therefore, no two different shard functions can ever execute in the same transaction, and
-  no third shard can ever sneak in at `vin >= 2`, even when foreign L1 funding/fee inputs are
-  attached at `vin >= 1` (or `vin >= 2`).
-
-## 4. `arkd` `SubmitOnchainTx` & `@arkade-os/sdk` Notes
-
-- **Works on stock `@arkade-os/sdk@0.5.24` `sendOnchain()` today:** `settle()` and `burn()`
-  (1 input, 0 extra packets, fee paid from `maxSettleFeeSats` or `Q - longOut - shortOut`).
-- **Needs multi-input / packet `SubmitOnchainTx` PSBT helper (`src/onchain.ts`) today:**
-  `transfer`, `split`, `merge`, `netBurn`, and `refresh` (because `ArkadeTransactionBuilder.buildOnchain()`
-  currently rejects `inputs.length > 1`, `.fund()`, and `.withPacket()`, even though `arkd`'s
-  `CosignOnchainTx` natively supports up to 64 mixed inputs, foreign L1 inputs, and Extension
-  packets). Lifting those checks in `@arkade-os/sdk` lets `src/onchain.ts` collapse directly
-  into `ArkadeTransactionBuilder`.
-- **CSV exit delay rule:** `arkd` refuses to cosign an onchain input once `confirmedAt + emergencyDelay - margin <= now`. Set `emergencyDelay >= BoardingExitDelay` comfortably beyond `expiry - now` (or call `refresh()` before maturity).
+- Use `await OptionShard.create(client, terms)` and `await FundingCoin.create(client, terms)` in
+  applications so the operator's `boardingExitDelay` is validated before deriving addresses.
+- `OnchainSpend` sets `VtxoTaprootTree`, `OperatorKeyTweak` (7 unspent script hashes on
+  `OptionShard`, omitted on single-leaf `FundingCoin`), `SigHash.DEFAULT`, and the 240-sat P2A
+  anchor by default, and refuses extra/change outputs directed to any shard, deposit, or anchor
+  address.
+- `FundingInput.sign(digest, unsignedTx)` receives both the `ArkadeTapSighash` digest and the
+  unsigned `Transaction` so wallets can inspect inputs, sequences, outputs, and fees before signing.

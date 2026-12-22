@@ -113,6 +113,32 @@ export function assertPayoffTerms(terms: SeriesPayoffTerms): void {
     });
 }
 
+const SECP256K1_P = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
+const SQRT_EXP = (SECP256K1_P + 1n) >> 2n;
+
+function modPow(base: bigint, exp: bigint, mod: bigint): bigint {
+    let result = 1n;
+    let b = base % mod;
+    let e = exp;
+    while (e > 0n) {
+        if ((e & 1n) === 1n) result = (result * b) % mod;
+        b = (b * b) % mod;
+        e >>= 1n;
+    }
+    return result;
+}
+
+/** True iff `bytes` is a valid 32-byte BIP-340 x-only secp256k1 public key (`lift_x` succeeds). */
+export function isValidXOnlyPubkey(bytes: Uint8Array): boolean {
+    if (bytes.length !== 32) return false;
+    let x = 0n;
+    for (const byte of bytes) x = (x << 8n) | BigInt(byte);
+    if (x === 0n || x >= SECP256K1_P) return false;
+    const y2 = (modPow(x, 3n, SECP256K1_P) + 7n) % SECP256K1_P;
+    const y = modPow(y2, SQRT_EXP, SECP256K1_P);
+    return (y * y) % SECP256K1_P === y2;
+}
+
 export function assertValid(what: string, rules: Record<string, boolean>): void {
     const broken = Object.keys(rules).find((rule) => !rules[rule]);
     if (broken) throw new Error(`invalid ${what}: ${broken}`);
