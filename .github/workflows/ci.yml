@@ -78,3 +78,69 @@ jobs:
       - name: Verify every contract guard is tested
         if: steps.diff.outputs.changed == 'true'
         run: node scripts/check-guards.mjs
+
+  e2e:
+    name: End to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Check out arkade-regtest
+        uses: actions/checkout@v6
+        with:
+          repository: ArkLabsHQ/arkade-regtest
+          ref: 9a48e981f5f55ce1c023e7904b359b648f5835ad
+          path: regtest
+          persist-credentials: false
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Start arkd v0.9.29 on regtest
+        run: node regtest/regtest.mjs start --env "$PWD/.env.regtest"
+
+      - name: Apply mainnet relay rules to Bitcoin Core
+        run: |
+          docker compose -p arkade-regtest \
+            -f regtest/docker/compose.base.yml \
+            -f regtest/docker/compose.ark.yml \
+            -f regtest/docker/compose.evm.yml \
+            -f test/e2e/compose.mainnet-relay.yml \
+            --profile base --profile ark up -d --force-recreate --no-deps bitcoin
+          for i in $(seq 1 30); do
+            if docker exec bitcoin bitcoin-cli -regtest -rpcuser=admin1 -rpcpassword=123 getblockcount >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec bitcoin bitcoin-cli -regtest -rpcuser=admin1 -rpcpassword=123 loadwallet default >/dev/null 2>&1 || true
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:32838/v1/cryptos/btc/status | grep -q '"isFullySynched":true'; then
+              break
+            fi
+            sleep 1
+          done
+
+      - name: Test
+        run: pnpm test:e2e
+
+      - name: Show operator logs on failure
+        if: failure()
+        run: |
+          for c in bitcoin arkd arkd-signer arkd-wallet; do
+            echo "===== logs: $c ====="
+            docker logs --tail 200 "$c" 2>&1 || true
+          done
