@@ -1,82 +1,115 @@
 export const DUST_SATS = 330n;
-const MAX_SATS = 1_000_000_000n;
-const MAX_PRICE_CENTS = 1_000_000_000n;
+export const MIN_MINT_SATS = 10_000n;
+export const MAX_SATS = 1_000_000_000n;
+export const MAX_PRICE_CENTS = 1_000_000_000n;
 
-export const OptionKind = {
-    CoveredCall: 0,
-    LimitedPut: 1,
-    PutSpread: 2,
-    CallSpread: 3,
-    CappedInversePut: 4,
-    UsdFlatCallSpread: 5,
-    Strangle: 6,
-    CappedCall: 7,
+export const SeriesKind = {
+    Call: 0,
+    Put: 1,
 } as const;
-export type OptionKind = (typeof OptionKind)[keyof typeof OptionKind];
+export type SeriesKind = (typeof SeriesKind)[keyof typeof SeriesKind];
 
-export interface PayoffTerms {
-    kind: OptionKind;
+export interface SeriesPayoffTerms {
+    kind: SeriesKind;
+    /** Primary strike K1 in USD cents. */
     strikeCents: bigint;
-    /** Floor, cap or second strike. Zero for a covered call or limited put. */
+    /** Optional cap (Call) or floor (Put) in USD cents. Zero means uncapped/unlimited. */
     limitCents: bigint;
-    collateralSats: bigint;
 }
 
-/** Sats the holder is owed at a fixing of `settlementCents`. */
-export function holderPayoff(terms: PayoffTerms, settlementCents: bigint): bigint {
+/** Sats owed to the Long side for `qtySats` at `settlementCents` (floored). */
+export function longPayoff(
+    terms: SeriesPayoffTerms,
+    settlementCents: bigint,
+    qtySats: bigint,
+): bigint {
     assertPayoffTerms(terms);
-    const { kind, strikeCents: strike, limitCents: limit, collateralSats: collateral } = terms;
+    assertValid("payoff", {
+        settlementCents: settlementCents > 0n && settlementCents <= MAX_PRICE_CENTS,
+        qtySats: qtySats > 0n && qtySats <= MAX_SATS,
+    });
+    const { kind, strikeCents: strike, limitCents: limit } = terms;
     const st = settlementCents;
-    assertValid("fixing", { settlementCents: st > 0n && st <= MAX_PRICE_CENTS });
-    const min = (a: bigint, b: bigint) => (a < b ? a : b);
-    switch (kind) {
-        case OptionKind.CoveredCall:
-            return st > strike ? (collateral * (st - strike)) / st : 0n;
-        case OptionKind.LimitedPut:
-            return st < strike ? min(collateral, (collateral * (strike - st)) / st) : 0n;
-        case OptionKind.PutSpread:
-            if (st <= limit) return collateral;
-            return st < strike ? (collateral * (strike - st)) / (strike - limit) : 0n;
-        case OptionKind.CallSpread:
-            if (st >= limit) return collateral;
-            return st > strike ? (collateral * (st - strike)) / (limit - strike) : 0n;
-        case OptionKind.CappedInversePut: {
-            if (st <= limit) return collateral;
-            const notional = (collateral * limit) / (strike - limit);
-            return st < strike ? min(collateral, (notional * (strike - st)) / st) : 0n;
-        }
-        case OptionKind.UsdFlatCallSpread: {
-            const notional = (collateral * limit) / (limit - strike);
-            const gain = (notional * (min(st, limit) - strike)) / st;
-            return st > strike ? min(collateral, gain) : 0n;
-        }
-        case OptionKind.Strangle:
-            if (st < strike) return min(collateral, (collateral * (strike - st)) / st);
-            return st > limit ? (collateral * (st - limit)) / st : 0n;
-        case OptionKind.CappedCall:
-            return st > strike ? (collateral * (min(st, limit) - strike)) / st : 0n;
+    if (kind === SeriesKind.Call) {
+        if (st <= strike) return 0n;
+        const eff = limit > 0n && st > limit ? limit : st;
+        return (qtySats * (eff - strike)) / st;
     }
+    const eff = limit > 0n && st < limit ? limit : st;
+    if (eff >= strike) return 0n;
+    const diff = strike - eff;
+    return diff >= st ? qtySats : (qtySats * diff) / st;
 }
 
-export function assertPayoffTerms(terms: PayoffTerms): void {
-    const { kind, strikeCents: strike, limitCents: limit, collateralSats: collateral } = terms;
-    const below = limit > 0n && limit < strike;
-    const above = limit > strike && limit <= MAX_PRICE_CENTS;
-    const limitFits: Record<OptionKind, boolean> = {
-        [OptionKind.CoveredCall]: limit === 0n,
-        [OptionKind.LimitedPut]: limit === 0n,
-        [OptionKind.PutSpread]: below,
-        [OptionKind.CallSpread]: above,
-        [OptionKind.CappedInversePut]: below,
-        [OptionKind.UsdFlatCallSpread]: above,
-        [OptionKind.Strangle]: limit >= strike && limit <= MAX_PRICE_CENTS,
-        [OptionKind.CappedCall]: above,
-    };
-    assertValid("option terms", {
-        kind: kind in limitFits,
+/** Sats owed to the Short side for `qtySats` at `settlementCents` (floored independently). */
+export function shortPayoff(
+    terms: SeriesPayoffTerms,
+    settlementCents: bigint,
+    qtySats: bigint,
+): bigint {
+    assertPayoffTerms(terms);
+    assertValid("payoff", {
+        settlementCents: settlementCents > 0n && settlementCents <= MAX_PRICE_CENTS,
+        qtySats: qtySats > 0n && qtySats <= MAX_SATS,
+    });
+    const { kind, strikeCents: strike, limitCents: limit } = terms;
+    const st = settlementCents;
+    if (kind === SeriesKind.Call) {
+        if (st <= strike) return qtySats;
+        if (limit > 0n && st > limit) {
+            return (qtySats * (st - (limit - strike))) / st;
+        }
+        return (qtySats * strike) / st;
+    }
+    const eff = limit > 0n && st < limit ? limit : st;
+    if (eff >= strike) return qtySats;
+    const diff = strike - eff;
+    if (diff >= st) return 0n;
+    return (qtySats * (st - diff)) / st;
+}
+
+export interface SettlementSplit {
+    longSats: bigint;
+    shortSats: bigint;
+    feeSats: bigint;
+}
+
+/**
+ * Exact minimum payouts enforced by `OptionShard.settle` for a shard of `lockedSats`
+ * given `settlementCents` and `feeSats` (0 <= feeSats <= maxSettleFeeSats).
+ */
+export function settlePayouts(
+    terms: SeriesPayoffTerms,
+    settlementCents: bigint,
+    lockedSats: bigint,
+    feeSats = 0n,
+): SettlementSplit {
+    assertValid("settlement", {
+        lockedSats: lockedSats >= MIN_MINT_SATS && lockedSats <= MAX_SATS,
+        feeSats: feeSats >= 0n && feeSats < lockedSats - DUST_SATS,
+    });
+    const longOwed = longPayoff(terms, settlementCents, lockedSats);
+    const shortOwed = lockedSats - longOwed;
+    const longFee = (feeSats * longOwed) / lockedSats;
+    const shortFee = feeSats - longFee;
+    const longNet = longOwed - longFee;
+    const shortNet = shortOwed - shortFee;
+    const total = lockedSats - feeSats;
+    if (longNet <= DUST_SATS) return { longSats: 0n, shortSats: total, feeSats };
+    if (shortNet <= DUST_SATS) return { longSats: total, shortSats: 0n, feeSats };
+    return { longSats: longNet, shortSats: shortNet, feeSats };
+}
+
+export function assertPayoffTerms(terms: SeriesPayoffTerms): void {
+    const { kind, strikeCents: strike, limitCents: limit } = terms;
+    const validLimit =
+        kind === SeriesKind.Call
+            ? limit === 0n || (limit > strike && limit <= MAX_PRICE_CENTS)
+            : limit === 0n || (limit > 0n && limit < strike);
+    assertValid("series terms", {
+        kind: kind === SeriesKind.Call || kind === SeriesKind.Put,
         strikeCents: strike > 0n && strike <= MAX_PRICE_CENTS,
-        limitCents: limitFits[kind],
-        collateralSats: collateral > DUST_SATS && collateral <= MAX_SATS,
+        limitCents: validLimit,
     });
 }
 

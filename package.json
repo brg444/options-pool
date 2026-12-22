@@ -1,9 +1,9 @@
 {
-    "name": "arkade-options-sdk",
+    "name": "options-pool",
     "version": "0.0.0",
     "private": true,
     "type": "module",
-    "description": "Bitcoin-settled options on Arkade: two contracts and the code to bind and spend them.",
+    "description": "UTXO-native sharded pooled options on Arkade: OptionShard contract and thin TypeScript SDK.",
     "main": "./dist/index.cjs",
     "module": "./dist/index.js",
     "types": "./dist/index.d.ts",

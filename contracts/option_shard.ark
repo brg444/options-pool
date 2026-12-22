@@ -1,0 +1,382 @@
+pragma arkade ^0.3.0;
+
+import "./lib/dia_csfs.ark";
+import "./lib/series_payoffs.ark";
+
+// UTXO-native pooled option shard for one series (works on Bitcoin L1 via SubmitOnchainTx
+// and offchain on VTXOs). Each UTXO holds Q sats backing Q Long + Q Short claims, with
+// owners committed in 128-byte extension packet 32:
+//   longPk (32B) || longProgram (32B) || shortPk (32B) || shortProgram (32B)
+contract OptionShard(
+  int kind,
+  int strikeCents,
+  int limitCents,
+  int expiry,
+  pubkey oraclePk,
+  pubkey oracleB,
+  pubkey oracleC,
+  pubkey backupPkA,
+  pubkey backupPkB,
+  int maxSettleFeeSats,
+  int emergencyDelay
+) {
+  const int STATE_PACKET = 32;
+  const int STATE_SIZE = 128;
+
+  private function scriptBytes(ScriptPubKey spk) bytes {
+    return int2bytes(spk.version, 1) + spk.program;
+  }
+
+  private function outpointBytes(int vin) bytes {
+    return tx.inputs[vin].outpoint.txid + int2bytes(tx.inputs[vin].outpoint.vout, 4);
+  }
+
+  private function readState(int vin) bytes {
+    require(tx.inputs[vin].packet.has(STATE_PACKET), "missing state");
+    bytes state = tx.inputs[vin].packet(STATE_PACKET);
+    require(size(state) == STATE_SIZE, "state size");
+    return state;
+  }
+
+  private function writeState(bytes nextState) {
+    require(size(nextState) == STATE_SIZE, "next state size");
+    require(tx.packet.has(STATE_PACKET), "missing next state");
+    require(tx.packet(STATE_PACKET) == nextState, "next state mismatch");
+  }
+
+  private function enforcePairPayouts(
+    ScriptPubKey shardSpk,
+    int firstOutIdx,
+    int longOutSats,
+    ScriptPubKey longScript,
+    int shortOutSats,
+    ScriptPubKey shortScript
+  ) {
+    if (longOutSats > 0 || shortOutSats > 0) {
+      let outA = tx.outputs[firstOutIdx].script;
+      int outAVal = tx.outputs[firstOutIdx].value;
+      if (longOutSats > 0 && shortOutSats > 0) {
+        require(longScript != shardSpk, "long aliases shard");
+        require(shortScript != shardSpk, "short aliases shard");
+        require(outA == longScript && outAVal >= longOutSats, "long payout");
+        let outB = tx.outputs[firstOutIdx + 1].script;
+        int outBVal = tx.outputs[firstOutIdx + 1].value;
+        require(outB == shortScript && outBVal >= shortOutSats, "short payout");
+      }
+      if (longOutSats > 0 && shortOutSats == 0) {
+        require(longScript != shardSpk, "long aliases shard");
+        require(outA == longScript && outAVal >= longOutSats, "long payout");
+      }
+      if (longOutSats == 0 && shortOutSats > 0) {
+        require(shortScript != shardSpk, "short aliases shard");
+        require(outA == shortScript && outAVal >= shortOutSats, "short payout");
+      }
+    }
+  }
+
+  private function verifyQuorumFixing(
+    int price,
+    int time,
+    int nonce,
+    int intentExpiry,
+    int diaKey,
+    signature diaSig,
+    int idx1,
+    signature sig1,
+    int idx2,
+    signature sig2
+  ) int {
+    require(oracleB != oraclePk && oracleC != oraclePk && oracleB != oracleC, "distinct oracles");
+    require(idx1 == 0 || idx1 == 1, "idx1");
+    require(idx2 == 1 || idx2 == 2, "idx2");
+    require(idx1 < idx2, "ordered quorum");
+
+    pubkey pk1 = oraclePk;
+    if (idx1 == 1) {
+      pk1 = oracleB;
+    }
+    pubkey pk2 = oracleB;
+    if (idx2 == 2) {
+      pk2 = oracleC;
+    }
+
+    int st = DiaCsfs.verifyFixing(expiry, pk1, price, time, nonce, intentExpiry, diaKey, diaSig, sig1);
+    bytes32 fixMsg = sha256(
+      bytes("BTCUSD-FIX") + bytes("fix") + int2bytes(expiry, 8) + int2bytes(st, 8) + int2bytes(time, 8)
+    );
+    require(checkSigFromStack(sig2, pk2, fixMsg), "oracle quorum 2");
+    return st;
+  }
+
+  // Transfers or atomically sells one side (0 = Long, 1 = Short) without the counterparty online.
+  function transfer(
+    int side,
+    pubkey newPk,
+    bytes32 newProgram,
+    int minSats,
+    ScriptPubKey sellerScript,
+    int deadline,
+    signature ownerSig
+  ) {
+    require(this.activeInputIndex == 0, "shard is input 0");
+    require(side == 0 || side == 1, "side");
+    require(minSats >= 0, "minSats");
+
+    int locked = tx.input.current.value;
+    require(locked >= SeriesPayoffs.MIN_MINT && locked <= SeriesPayoffs.Q_MAX, "shard bounds");
+
+    bytes state = readState(0);
+    let shardSpk = tx.inputs[0].script;
+    bytes shardBytes = scriptBytes(shardSpk);
+    bytes opBytes = outpointBytes(0);
+
+    pubkey ownerPk = pubkey(substr(state, 0, 32));
+    bytes nextState = bytes(newPk) + newProgram + substr(state, 64, 64);
+    if (side == 1) {
+      ownerPk = pubkey(substr(state, 64, 32));
+      nextState = substr(state, 0, 64) + bytes(newPk) + newProgram;
+    }
+
+    if (minSats == 0) {
+      bytes32 msg = sha256(
+        bytes("os/transfer/v1")
+          + shardBytes
+          + opBytes
+          + int2bytes(side, 1)
+          + bytes(newPk)
+          + newProgram
+      );
+      require(checkSigFromStack(ownerSig, ownerPk, msg), "owner sig");
+    } else {
+      require(minSats >= SeriesPayoffs.DUST, "sale dust");
+      require(deadline > 0 && !checkTime(deadline), "sale expired");
+      require(sellerScript != shardSpk, "seller aliases shard");
+      bytes32 msg = sha256(
+        bytes("os/sell/v1")
+          + shardBytes
+          + opBytes
+          + int2bytes(side, 1)
+          + int2bytes(minSats, 8)
+          + scriptBytes(sellerScript)
+          + int2bytes(deadline, 8)
+      );
+      require(checkSigFromStack(ownerSig, ownerPk, msg), "seller sig");
+      require(tx.outputs[1].script == sellerScript, "seller script");
+      require(tx.outputs[1].value >= minSats, "seller short");
+    }
+
+    require(tx.outputs[0].script == shardSpk, "shard script");
+    require(tx.outputs[0].value >= locked, "shard value");
+    writeState(nextState);
+  }
+
+  // Splits one shard into two identically owned shards, each >= MIN_MINT.
+  function split(int side, int splitSats, signature ownerSig) {
+    require(this.activeInputIndex == 0, "shard is input 0");
+    require(side == 0 || side == 1, "side");
+
+    int locked = tx.input.current.value;
+    require(locked <= SeriesPayoffs.Q_MAX, "shard cap");
+    require(splitSats >= SeriesPayoffs.MIN_MINT && locked - splitSats >= SeriesPayoffs.MIN_MINT, "split min");
+
+    bytes state = readState(0);
+    let shardSpk = tx.inputs[0].script;
+    pubkey ownerPk = pubkey(substr(state, 0, 32));
+    if (side == 1) {
+      ownerPk = pubkey(substr(state, 64, 32));
+    }
+
+    bytes32 msg = sha256(
+      bytes("os/split/v1")
+        + scriptBytes(shardSpk)
+        + outpointBytes(0)
+        + int2bytes(side, 1)
+        + int2bytes(splitSats, 8)
+    );
+    require(checkSigFromStack(ownerSig, ownerPk, msg), "owner sig");
+
+    require(tx.outputs[0].script == shardSpk && tx.outputs[0].value == splitSats, "split 0");
+    require(tx.outputs[1].script == shardSpk && tx.outputs[1].value == locked - splitSats, "split 1");
+    writeState(state);
+  }
+
+  // Consolidates two shards with identical owners into one shard.
+  function merge() {
+    require(this.activeInputIndex == 0 || this.activeInputIndex == 1, "merge inputs");
+    let shardSpk = tx.inputs[0].script;
+    require(tx.inputs[1].script == shardSpk, "same series");
+    require(tx.inputs[0].arkadeScriptHash == tx.inputs[1].arkadeScriptHash, "both merge");
+
+    bytes state0 = readState(0);
+    bytes state1 = readState(1);
+    require(state0 == state1, "same owners");
+
+    int q0 = tx.inputs[0].value;
+    int q1 = tx.inputs[1].value;
+    require(q0 >= SeriesPayoffs.MIN_MINT && q1 >= SeriesPayoffs.MIN_MINT, "shard min");
+    int total = q0 + q1;
+    require(total <= SeriesPayoffs.Q_MAX, "merge cap");
+
+    require(tx.outputs[0].script == shardSpk && tx.outputs[0].value >= total, "merged shard");
+    writeState(state0);
+  }
+
+  // Oracle-free early close of a single shard signed by both its Long and Short owners.
+  function burn(
+    int longOutSats,
+    ScriptPubKey longScript,
+    int shortOutSats,
+    ScriptPubKey shortScript,
+    signature longSig,
+    signature shortSig
+  ) {
+    require(this.activeInputIndex == 0, "shard is input 0");
+    int locked = tx.input.current.value;
+    require(locked >= SeriesPayoffs.MIN_MINT && locked <= SeriesPayoffs.Q_MAX, "shard bounds");
+    require(longOutSats >= 0 && shortOutSats >= 0 && longOutSats + shortOutSats <= locked, "burn split");
+
+    bytes state = readState(0);
+    let shardSpk = tx.inputs[0].script;
+    bytes shardBytes = scriptBytes(shardSpk);
+    bytes opBytes = outpointBytes(0);
+
+    pubkey longPk = pubkey(substr(state, 0, 32));
+    pubkey shortPk = pubkey(substr(state, 64, 32));
+
+    bytes32 longMsg = sha256(
+      bytes("os/burn/v1")
+        + shardBytes
+        + opBytes
+        + int2bytes(0, 1)
+        + int2bytes(longOutSats, 8)
+        + scriptBytes(longScript)
+    );
+    require(checkSigFromStack(longSig, longPk, longMsg), "long sig");
+
+    bytes32 shortMsg = sha256(
+      bytes("os/burn/v1")
+        + shardBytes
+        + opBytes
+        + int2bytes(1, 1)
+        + int2bytes(shortOutSats, 8)
+        + scriptBytes(shortScript)
+    );
+    require(checkSigFromStack(shortSig, shortPk, shortMsg), "short sig");
+
+    enforcePairPayouts(shardSpk, 0, longOutSats, longScript, shortOutSats, shortScript);
+  }
+
+  // Cross-counterparty fungible pair burn: burns Long from input 0 and Short from input 1,
+  // re-pairing input 1's Long with input 0's Short on output 0 while releasing Q sats.
+  function netBurn(
+    int longOutSats,
+    ScriptPubKey longScript,
+    int shortOutSats,
+    ScriptPubKey shortScript,
+    signature longSig,
+    signature shortSig
+  ) {
+    require(this.activeInputIndex == 0 || this.activeInputIndex == 1, "netBurn inputs");
+    let shardSpk = tx.inputs[0].script;
+    require(tx.inputs[1].script == shardSpk, "same series");
+    require(tx.inputs[0].arkadeScriptHash == tx.inputs[1].arkadeScriptHash, "both netBurn");
+
+    int q0 = tx.inputs[0].value;
+    int q1 = tx.inputs[1].value;
+    require(q0 == q1 && q0 >= SeriesPayoffs.MIN_MINT && q0 <= SeriesPayoffs.Q_MAX, "matching size");
+    require(longOutSats >= 0 && shortOutSats >= 0 && longOutSats + shortOutSats <= q0, "netBurn split");
+
+    bytes state0 = readState(0);
+    bytes state1 = readState(1);
+    bytes shardBytes = scriptBytes(shardSpk);
+
+    pubkey longPk0 = pubkey(substr(state0, 0, 32));
+    pubkey shortPk1 = pubkey(substr(state1, 64, 32));
+
+    bytes32 longMsg = sha256(
+      bytes("os/netburn/v1")
+        + shardBytes
+        + outpointBytes(0)
+        + int2bytes(0, 1)
+        + int2bytes(longOutSats, 8)
+        + scriptBytes(longScript)
+    );
+    require(checkSigFromStack(longSig, longPk0, longMsg), "long0 sig");
+
+    bytes32 shortMsg = sha256(
+      bytes("os/netburn/v1")
+        + shardBytes
+        + outpointBytes(1)
+        + int2bytes(1, 1)
+        + int2bytes(shortOutSats, 8)
+        + scriptBytes(shortScript)
+    );
+    require(checkSigFromStack(shortSig, shortPk1, shortMsg), "short1 sig");
+
+    bytes nextState = substr(state1, 0, 64) + substr(state0, 64, 64);
+    require(tx.outputs[0].script == shardSpk && tx.outputs[0].value >= q0, "surviving shard");
+    writeState(nextState);
+
+    enforcePairPayouts(shardSpk, 1, longOutSats, longScript, shortOutSats, shortScript);
+  }
+
+  // Permissionless post-expiry settlement with DIA print + 2-of-3 oracle quorum.
+  function settle(
+    int price,
+    int time,
+    int nonce,
+    int intentExpiry,
+    int diaKey,
+    signature diaSig,
+    int idx1,
+    signature sig1,
+    int idx2,
+    signature sig2
+  ) {
+    require(this.activeInputIndex == 0, "shard is input 0");
+    int locked = tx.input.current.value;
+    require(locked >= SeriesPayoffs.MIN_MINT && locked <= SeriesPayoffs.Q_MAX, "shard bounds");
+    require(maxSettleFeeSats >= 0 && maxSettleFeeSats < locked - SeriesPayoffs.DUST, "maxSettleFee");
+
+    bytes state = readState(0);
+    ScriptPubKey longScript = { version: 1, program: substr(state, 32, 32) };
+    ScriptPubKey shortScript = { version: 1, program: substr(state, 96, 32) };
+
+    int st = verifyQuorumFixing(price, time, nonce, intentExpiry, diaKey, diaSig, idx1, sig1, idx2, sig2);
+    int longOwed = SeriesPayoffs.longPayoff(kind, st, strikeCents, limitCents, locked);
+    int shortOwed = locked - longOwed;
+
+    int longFee = maxSettleFeeSats * longOwed / locked;
+    int shortFee = maxSettleFeeSats - longFee;
+    int longMin = longOwed - longFee;
+    int shortMin = shortOwed - shortFee;
+    int totalMin = locked - maxSettleFeeSats;
+
+    let out0 = tx.outputs[0].script;
+    int out0Val = tx.outputs[0].value;
+    if (longMin > SeriesPayoffs.DUST && shortMin > SeriesPayoffs.DUST) {
+      require(out0 == longScript && out0Val >= longMin, "long short");
+      require(tx.outputs[1].script == shortScript && tx.outputs[1].value >= shortMin, "short short");
+    }
+    if (longMin <= SeriesPayoffs.DUST) {
+      require(out0 == shortScript && out0Val >= totalMin, "short short");
+    }
+    if (shortMin <= SeriesPayoffs.DUST && longMin > SeriesPayoffs.DUST) {
+      require(out0 == longScript && out0Val >= totalMin, "long short");
+    }
+  }
+
+  // Permissionless CSV clock refresh on L1 preserving exact script, value and owners.
+  function refresh() {
+    require(this.activeInputIndex == 0, "shard is input 0");
+    bytes state = readState(0);
+    require(tx.outputs[0].script == tx.inputs[0].script, "shard script");
+    require(tx.outputs[0].value >= tx.input.current.value, "shard value");
+    writeState(state);
+  }
+
+  function emergencySweep(signature sigA, signature sigB) tapscript {
+    require(older(emergencyDelay));
+    require(checkMultisig([backupPkA, backupPkB], [sigA, sigB]));
+  }
+}

@@ -1,0 +1,86 @@
+pragma arkade ^0.3.0;
+
+// Pooled series payoffs for OptionPool, with prices in USD cents and quantities in sats.
+//   0 call or capped call (limit == 0 uncapped, else limit > strike)
+//   1 inverse put or put spread (limit == 0 unlimited, else 0 < limit < strike)
+// Independent floor division guarantees sum(longPayoff) + sum(shortPayoff) <= totalCollateral.
+library SeriesPayoffs {
+  const int DUST = 330;
+  const int MIN_MINT = 10000;
+  const int Q_MAX = 1000000000;
+  const int PRICE_MAX = 1000000000;
+
+  function validateParams(int kind, int strike, int limit) {
+    require(kind == 0 || kind == 1, "series kind");
+    require(strike > 0 && strike <= PRICE_MAX, "strike");
+    if (kind == 0) {
+      require(limit == 0 || (limit > strike && limit <= PRICE_MAX), "call limit");
+    } else {
+      require(limit == 0 || (limit > 0 && limit < strike), "put limit");
+    }
+  }
+
+  function longPayoff(int kind, int st, int strike, int limit, int qty) int {
+    validateParams(kind, strike, limit);
+    require(st > 0 && st <= PRICE_MAX, "price");
+    require(qty > 0 && qty <= Q_MAX, "qty");
+
+    int pay = 0;
+    if (kind == 0) {
+      if (st > strike) {
+        int eff = st;
+        if (limit > 0 && eff > limit) {
+          eff = limit;
+        }
+        pay = qty * (eff - strike) / st;
+      }
+    } else {
+      int eff = st;
+      if (limit > 0 && eff < limit) {
+        eff = limit;
+      }
+      if (eff < strike) {
+        int diff = strike - eff;
+        if (diff >= st) {
+          pay = qty;
+        } else {
+          pay = qty * diff / st;
+        }
+      }
+    }
+    require(pay >= 0 && pay <= qty, "long bounds");
+    return pay;
+  }
+
+  function shortPayoff(int kind, int st, int strike, int limit, int qty) int {
+    validateParams(kind, strike, limit);
+    require(st > 0 && st <= PRICE_MAX, "price");
+    require(qty > 0 && qty <= Q_MAX, "qty");
+
+    int pay = qty;
+    if (kind == 0) {
+      if (st > strike) {
+        if (limit > 0 && st > limit) {
+          pay = qty * (st - (limit - strike)) / st;
+        } else {
+          pay = qty * strike / st;
+        }
+      }
+    } else {
+      int eff = st;
+      if (limit > 0 && eff < limit) {
+        eff = limit;
+      }
+      if (eff < strike) {
+        int diff = strike - eff;
+        if (diff >= st) {
+          pay = 0;
+        } else {
+          pay = qty * (st - diff) / st;
+        }
+      }
+    }
+    require(pay >= 0 && pay <= qty, "short bounds");
+    return pay;
+  }
+}

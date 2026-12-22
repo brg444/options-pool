@@ -1,23 +1,34 @@
 import {
-    type ArkTxInput,
     arkade,
     CSVMultisigTapscript,
-    DefaultVtxo,
     EmulatorPacket,
     Extension,
     type OperatorInfo,
     Transaction,
+    UnknownPacket,
 } from "@arkade-os/sdk";
 import { type ExecuteResult, execute } from "@arkade-os/vm";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { base64, hex } from "@scure/base";
 import { RawWitness } from "@scure/btc-signer";
 import { vi } from "vitest";
-import { type DiaPrint, OptionKind, type OptionTerms } from "../src";
+import {
+    type DiaPrint,
+    encodeShardState,
+    type ForeignL1Input,
+    type OnchainSpend,
+    p2trScript,
+    SeriesKind,
+    type ShardCoin,
+    type ShardState,
+    type ShardTerms,
+    STATE_PACKET_TYPE,
+} from "../src";
 
 export const OPERATOR_EXIT_DELAY = 2_048n;
-export const ORACLES = [keyPair(10), keyPair(11), keyPair(12)];
-export const STRANGER = p2tr(keyPair(30).publicKey);
+export const ORACLES = [keyPair(10), keyPair(11), keyPair(12)] as const;
+export const BACKUPS = [keyPair(13), keyPair(14)] as const;
+export const STRANGER = p2trScript(keyPair(30).publicKey);
 
 export const DIA_PRINTS: { expiry: bigint; print: DiaPrint }[] = [
     {
@@ -48,23 +59,15 @@ export const DIA_PRINTS: { expiry: bigint; print: DiaPrint }[] = [
     },
 ];
 
-export const TERMS: OptionTerms = {
-    kind: OptionKind.CoveredCall,
+export const TERMS: ShardTerms = {
+    kind: SeriesKind.Call,
     strikeCents: 5_000_000n,
     limitCents: 0n,
-    collateralSats: 50_000n,
-    premiumSats: 1_200n,
     expiry: DIA_PRINTS[0].expiry,
-    writerPk: keyPair(2).publicKey,
-    holderPk: keyPair(3).publicKey,
-    writerScript: p2tr(keyPair(4).publicKey),
-    holderScript: p2tr(keyPair(5).publicKey),
-    oraclePk: ORACLES[0].publicKey,
-    backupOraclePks: [ORACLES[1].publicKey, ORACLES[2].publicKey],
-    backupPk: keyPair(13).publicKey,
-    voidAfterSeconds: 604_800n,
-    finalExitDelaySeconds: 108_032n,
-    fallbackDelaySeconds: 2_591_744n,
+    oraclePks: [ORACLES[0].publicKey, ORACLES[1].publicKey, ORACLES[2].publicKey],
+    backupPks: [BACKUPS[0].publicKey, BACKUPS[1].publicKey],
+    maxSettleFeeSats: 500n,
+    emergencyDelaySeconds: 2_591_744n,
 };
 
 const OPERATOR = keyPair(1);
@@ -96,93 +99,84 @@ export const client = await arkade.Arkade.connect({
     },
 });
 
-export interface Payment {
-    what: string;
-    to: Uint8Array;
-    sats: bigint;
-}
-
-export function attacksOn(payments: Payment[]) {
-    return payments.flatMap(({ what }, target) => [
-        {
-            name: `${what} underpaid`,
-            payments: payments.map((p, i) => (i === target ? { ...p, sats: p.sats - 1n } : p)),
-        },
-        {
-            name: `${what} paid to a stranger`,
-            payments: payments.map((p, i) => (i === target ? { ...p, to: STRANGER } : p)),
-        },
-    ]);
-}
-
-export function pay(builder: arkade.ArkadeTransactionBuilder, payments: Payment[]) {
-    for (const { to, sats } of payments) builder.to(to, sats);
-    return builder.change(STRANGER);
-}
-
 export function keyPair(seed: number) {
     const secret = new Uint8Array(32).fill(seed);
     return { secret, publicKey: schnorr.getPublicKey(secret) };
 }
 
-export function p2tr(outputKey: Uint8Array): Uint8Array {
-    return Uint8Array.from([0x51, 0x20, ...outputKey]);
+/** Register a synthetic L1 mint tx holding one `OptionShard` output + packet 32 state. */
+export function mintShardCoin(shardScript: Uint8Array, sats: bigint, state: ShardState): ShardCoin {
+    const tx = new Transaction({ version: 2, allowUnknownOutputs: true });
+    tx.addInput({ txid: new Uint8Array(32).fill((sources.size % 250) + 1), index: sources.size });
+    tx.addOutput({ script: shardScript, amount: sats });
+    const ext = Extension.create([
+        new UnknownPacket(STATE_PACKET_TYPE, encodeShardState(state)),
+    ]).txOut();
+    tx.addOutput({ script: ext.script, amount: ext.amount });
+    sources.set(tx.id, tx);
+    return { txid: tx.id, vout: 0, value: sats };
 }
 
-export function coinAt(script: Uint8Array, sats: bigint): arkade.Utxo {
-    const source = new Transaction({ version: 3 });
-    source.addInput({ txid: new Uint8Array(32).fill(sources.size + 1), index: 0 });
-    source.addOutput({ script, amount: sats });
-    sources.set(source.id, source);
-    return { txid: source.id, vout: 0, value: Number(sats) };
+/** Register a synthetic L1 wallet UTXO for paying purchase price or miner fees. */
+export function l1WalletCoin(sats: bigint, seed = 20): ForeignL1Input {
+    const script = p2trScript(keyPair(seed).publicKey);
+    const tx = new Transaction({ version: 2, allowUnknownOutputs: true });
+    tx.addInput({ txid: new Uint8Array(32).fill((sources.size % 250) + 1), index: sources.size });
+    tx.addOutput({ script, amount: sats });
+    sources.set(tx.id, tx);
+    return { txid: tx.id, vout: 0, value: sats, script };
 }
 
-export function walletCoin(sats: bigint): ArkTxInput {
-    const script = new DefaultVtxo.Script({
-        pubKey: keyPair(20).publicKey,
-        serverPubKey: OPERATOR.publicKey,
-        csvTimelock: { type: "seconds", value: OPERATOR_EXIT_DELAY },
-    });
-    return {
-        ...coinAt(script.pkScript, sats),
-        tapLeafScript: script.forfeit(),
-        tapTree: script.encode(),
-    };
+/** Record an executed spend tx so its child outputs can be spent in subsequent VM steps. */
+export function recordTx(tx: Transaction): void {
+    sources.set(tx.id, tx);
 }
 
-export async function run(
+/** Execute every covenant input of an `OnchainSpend` (or raw `Transaction`) in `@arkade-os/vm`. */
+export async function runOnchain(
+    spendOrTx: OnchainSpend | Transaction,
     contract: arkade.ArkadeContract,
-    fn: string,
-    builder: arkade.ArkadeTransactionBuilder,
+    fnNames: string | readonly string[],
     now: bigint,
 ): Promise<ExecuteResult[]> {
-    const { arkTx, checkpoints } = await builder.build();
-    const leaf = contract.vtxoScript.functionByName(fn);
-    const packet = Extension.fromTx(arkTx).getPacketByType(EmulatorPacket.PACKET_TYPE);
-    if (!leaf || !packet) throw new Error(`no Arkade Script for ${fn}`);
-    const prevouts = checkpoints.map((checkpoint) => {
-        const source = sources.get(hex.encode(checkpoint.getInput(0).txid ?? new Uint8Array()));
-        const coin = source?.getOutput(0);
-        if (!source || !coin?.script || coin.amount === undefined) throw new Error("unknown coin");
-        return {
-            amount: coin.amount,
-            script: hex.encode(coin.script),
+    const tx = spendOrTx instanceof Transaction ? spendOrTx : spendOrTx.build();
+    const packet = Extension.fromTx(tx).getPacketByType(EmulatorPacket.PACKET_TYPE);
+    if (!packet) throw new Error("missing EmulatorPacket on transaction");
+
+    const prevouts: { amount: bigint; script: string; arkTx: string }[] = [];
+    for (let i = 0; i < tx.inputsLength; i++) {
+        const inp = tx.getInput(i);
+        const parentTxid = hex.encode(inp.txid ?? new Uint8Array());
+        const source = sources.get(parentTxid);
+        const out = source?.getOutput(inp.index ?? 0);
+        if (!source || !out?.script || out.amount === undefined) {
+            throw new Error(`unknown prevout ${parentTxid}:${inp.index}`);
+        }
+        prevouts.push({
+            amount: out.amount,
+            script: hex.encode(out.script),
             arkTx: hex.encode(source.unsignedTx),
-        };
-    });
-    const entries = EmulatorPacket.fromBytes(packet.serialize()).entries;
-    // @arkade-os/vm takes the operator's time from the system clock.
+        });
+    }
+
+    const entries = EmulatorPacket.fromBytes(packet.serialize()).entries.sort(
+        (a, b) => a.vin - b.vin,
+    );
+    const names = typeof fnNames === "string" ? entries.map(() => fnNames) : fnNames;
+
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(Number(now) * 1000);
     try {
         const results: ExecuteResult[] = [];
-        for (const entry of entries.sort((a, b) => a.vin - b.vin)) {
+        for (const [idx, entry] of entries.entries()) {
+            const leaf = contract.vtxoScript.functionByName(names[idx]!);
+            if (!leaf) throw new Error(`unknown function leaf ${names[idx]}`);
             results.push(
                 await execute({
                     script: hex.encode(entry.script),
                     leaf: hex.encode(leaf.leafScript),
                     stack: RawWitness.decode(entry.witness ?? Uint8Array.of(0)).map(hex.encode),
-                    tx: hex.encode(arkTx.unsignedTx),
+                    tx: hex.encode(tx.unsignedTx),
                     inputIndex: entry.vin,
                     prevouts,
                 }),

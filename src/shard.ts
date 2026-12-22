@@ -1,0 +1,593 @@
+import { arkade, timelockToSequence } from "@arkade-os/sdk";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { hex } from "@scure/base";
+import artifact from "./artifacts/OptionShard.json";
+import { centsOf, type DiaPrint, type QuorumSignature } from "./fixing";
+import {
+    encodeShardMintOutputs,
+    OnchainSpend,
+    type ShardCoin,
+    statePacket,
+    type TxOutput,
+} from "./onchain";
+import {
+    assertPayoffTerms,
+    assertValid,
+    DUST_SATS,
+    MAX_SATS,
+    MIN_MINT_SATS,
+    type SeriesPayoffTerms,
+    settlePayouts,
+} from "./payoff";
+
+export type Side = "long" | "short";
+
+export interface ShardTerms extends SeriesPayoffTerms {
+    /** Unix seconds aligned to the 5-minute DIA grid. */
+    expiry: bigint;
+    /** Three distinct BIP-340 fixing oracle pubkeys (2-of-3 quorum at maturity). */
+    oraclePks: readonly [Uint8Array, Uint8Array, Uint8Array];
+    /** Two distinct L1 emergency recovery guardian pubkeys (2-of-2 CSV sweep). */
+    backupPks: readonly [Uint8Array, Uint8Array];
+    /** Maximum L1 miner fee deductible from a shard during permissionless `settle()`. */
+    maxSettleFeeSats: bigint;
+    /** Onchain CSV delay (seconds, multiple of 512) before 2-of-2 guardian emergency sweep. */
+    emergencyDelaySeconds: bigint;
+}
+
+/** The 128-byte state committed in Extension packet 32 for each live `OptionShard` UTXO. */
+export interface ShardState {
+    longPk: Uint8Array;
+    longProgram: Uint8Array;
+    shortPk: Uint8Array;
+    shortProgram: Uint8Array;
+}
+
+export const SHARD_STATE_SIZE = 128;
+
+export function encodeShardState(state: ShardState): Uint8Array {
+    assertValid("shard state", {
+        longPk: state.longPk.length === 32,
+        longProgram: state.longProgram.length === 32,
+        shortPk: state.shortPk.length === 32,
+        shortProgram: state.shortProgram.length === 32,
+    });
+    const out = new Uint8Array(SHARD_STATE_SIZE);
+    out.set(state.longPk, 0);
+    out.set(state.longProgram, 32);
+    out.set(state.shortPk, 64);
+    out.set(state.shortProgram, 96);
+    return out;
+}
+
+export function decodeShardState(bytes: Uint8Array): ShardState {
+    if (bytes.length !== SHARD_STATE_SIZE) {
+        throw new Error(
+            `invalid shard state length: expected ${SHARD_STATE_SIZE}, got ${bytes.length}`,
+        );
+    }
+    return {
+        longPk: bytes.slice(0, 32),
+        longProgram: bytes.slice(32, 64),
+        shortPk: bytes.slice(64, 96),
+        shortProgram: bytes.slice(96, 128),
+    };
+}
+
+export function p2trScript(program: Uint8Array): Uint8Array {
+    if (program.length !== 32) throw new Error("expected 32-byte P2TR program");
+    return Uint8Array.from([0x51, 0x20, ...program]);
+}
+
+export function scriptProgram(script: Uint8Array): Uint8Array {
+    if (script.length !== 34 || script[0] !== 0x51 || script[1] !== 0x20) {
+        throw new Error("expected a P2TR output script");
+    }
+    return script.slice(2);
+}
+
+/**
+ * UTXO-native pooled option shard contract.
+ * Every minted shard UTXO holds `Q` sats of collateral and commits to its Long and Short
+ * owners in 128-byte Extension packet 32.
+ */
+export class OptionShard {
+    readonly contract: arkade.ArkadeContract;
+
+    constructor(
+        readonly client: arkade.Arkade,
+        readonly terms: ShardTerms,
+    ) {
+        assertTerms(client, terms);
+        const [oraclePk, oracleB, oracleC] = terms.oraclePks;
+        const [backupPkA, backupPkB] = terms.backupPks;
+        const program = arkade.programFromArtifact(artifact, { singleOperatorKey: true });
+        this.contract = client.contract(program, {
+            kind: BigInt(terms.kind),
+            strikeCents: terms.strikeCents,
+            limitCents: terms.limitCents,
+            expiry: terms.expiry,
+            oraclePk,
+            oracleB,
+            oracleC,
+            backupPkA,
+            backupPkB,
+            maxSettleFeeSats: terms.maxSettleFeeSats,
+            emergencyDelay: csvSequence(terms.emergencyDelaySeconds),
+        });
+    }
+
+    /** Outputs (`shard` + `OP_RETURN` state packet) to mint a new shard from any L1 wallet tx. */
+    mintOutputs(collateralSats: bigint, state: ShardState): TxOutput[] {
+        assertValid("mint", {
+            collateralSats: collateralSats >= MIN_MINT_SATS && collateralSats <= MAX_SATS,
+        });
+        return encodeShardMintOutputs(
+            this.contract.pkScript,
+            collateralSats,
+            encodeShardState(state),
+        );
+    }
+
+    /** Digest signed by the current `side` owner for a direct transfer (`minSats == 0`). */
+    transferDigest(
+        coin: Pick<ShardCoin, "txid" | "vout">,
+        side: Side,
+        newPk: Uint8Array,
+        newProgram: Uint8Array,
+    ): Uint8Array {
+        return sha256(
+            concat(
+                utf8("os/transfer/v1"),
+                scriptBytes(this.contract.pkScript),
+                outpointBytes(coin),
+                Uint8Array.of(side === "long" ? 0 : 1),
+                newPk,
+                newProgram,
+            ),
+        );
+    }
+
+    /** Digest signed by the current `side` owner for an open atomic BTC sell offer. */
+    sellDigest(
+        coin: Pick<ShardCoin, "txid" | "vout">,
+        side: Side,
+        minSats: bigint,
+        sellerScript: Uint8Array,
+        deadline: bigint,
+    ): Uint8Array {
+        return sha256(
+            concat(
+                utf8("os/sell/v1"),
+                scriptBytes(this.contract.pkScript),
+                outpointBytes(coin),
+                Uint8Array.of(side === "long" ? 0 : 1),
+                u64LE(minSats),
+                scriptBytes(sellerScript),
+                u64LE(deadline),
+            ),
+        );
+    }
+
+    /** Digest signed by either side's owner to split a shard into `splitSats` and `Q - splitSats`. */
+    splitDigest(coin: Pick<ShardCoin, "txid" | "vout">, side: Side, splitSats: bigint): Uint8Array {
+        return sha256(
+            concat(
+                utf8("os/split/v1"),
+                scriptBytes(this.contract.pkScript),
+                outpointBytes(coin),
+                Uint8Array.of(side === "long" ? 0 : 1),
+                u64LE(splitSats),
+            ),
+        );
+    }
+
+    /** Digest signed by `side` owner for single-shard oracle-free `burn()`. */
+    burnDigest(
+        coin: Pick<ShardCoin, "txid" | "vout">,
+        side: Side,
+        outSats: bigint,
+        recipientScript: Uint8Array,
+    ): Uint8Array {
+        return sha256(
+            concat(
+                utf8("os/burn/v1"),
+                scriptBytes(this.contract.pkScript),
+                outpointBytes(coin),
+                Uint8Array.of(side === "long" ? 0 : 1),
+                u64LE(outSats),
+                scriptBytes(recipientScript),
+            ),
+        );
+    }
+
+    /** Digest signed by `longPk0` (on input 0) or `shortPk1` (on input 1) for cross-shard `netBurn()`. */
+    netBurnDigest(
+        coin: Pick<ShardCoin, "txid" | "vout">,
+        side: Side,
+        outSats: bigint,
+        recipientScript: Uint8Array,
+    ): Uint8Array {
+        return sha256(
+            concat(
+                utf8("os/netburn/v1"),
+                scriptBytes(this.contract.pkScript),
+                outpointBytes(coin),
+                Uint8Array.of(side === "long" ? 0 : 1),
+                u64LE(outSats),
+                scriptBytes(recipientScript),
+            ),
+        );
+    }
+
+    /** Direct owner-signed transfer of one side to `(newPk, newProgram)` without counterparty online. */
+    transfer(
+        coin: ShardCoin,
+        state: ShardState,
+        params: {
+            side: Side;
+            newPk: Uint8Array;
+            newProgram: Uint8Array;
+            ownerSig: Uint8Array;
+        },
+    ): OnchainSpend {
+        const nextState: ShardState =
+            params.side === "long"
+                ? { ...state, longPk: params.newPk, longProgram: params.newProgram }
+                : { ...state, shortPk: params.newPk, shortProgram: params.newProgram };
+        const dummySeller = p2trScript(params.newProgram);
+        return new OnchainSpend(
+            this.client,
+            [
+                {
+                    contract: this.contract,
+                    fn: "transfer",
+                    args: [
+                        params.side === "long" ? 0n : 1n,
+                        params.newPk,
+                        params.newProgram,
+                        0n,
+                        spkArg(dummySeller),
+                        0n,
+                        params.ownerSig,
+                    ],
+                    coin,
+                },
+            ],
+            [{ script: this.contract.pkScript, amount: coin.value }],
+            [statePacket(encodeShardState(nextState))],
+        );
+    }
+
+    /** Atomically fill an open offchain-signed sell offer for one side of a shard. */
+    fillSale(
+        coin: ShardCoin,
+        state: ShardState,
+        params: {
+            side: Side;
+            buyerPk: Uint8Array;
+            buyerProgram: Uint8Array;
+            minSats: bigint;
+            sellerScript: Uint8Array;
+            deadline: bigint;
+            sellerSig: Uint8Array;
+            paidSats?: bigint;
+        },
+    ): OnchainSpend {
+        const paid = params.paidSats ?? params.minSats;
+        assertValid("sale", {
+            minSats: params.minSats >= DUST_SATS,
+            paidSats: paid >= params.minSats,
+            deadline: params.deadline > 0n,
+        });
+        const nextState: ShardState =
+            params.side === "long"
+                ? { ...state, longPk: params.buyerPk, longProgram: params.buyerProgram }
+                : { ...state, shortPk: params.buyerPk, shortProgram: params.buyerProgram };
+        return new OnchainSpend(
+            this.client,
+            [
+                {
+                    contract: this.contract,
+                    fn: "transfer",
+                    args: [
+                        params.side === "long" ? 0n : 1n,
+                        params.buyerPk,
+                        params.buyerProgram,
+                        params.minSats,
+                        spkArg(params.sellerScript),
+                        params.deadline,
+                        params.sellerSig,
+                    ],
+                    coin,
+                },
+            ],
+            [
+                { script: this.contract.pkScript, amount: coin.value },
+                { script: params.sellerScript, amount: paid },
+            ],
+            [statePacket(encodeShardState(nextState))],
+        );
+    }
+
+    /** Split one shard into `splitSats` and `coin.value - splitSats` (both >= MIN_MINT_SATS). */
+    split(
+        coin: ShardCoin,
+        state: ShardState,
+        params: { side: Side; splitSats: bigint; ownerSig: Uint8Array },
+    ): OnchainSpend {
+        const rem = coin.value - params.splitSats;
+        assertValid("split", {
+            splitSats: params.splitSats >= MIN_MINT_SATS && rem >= MIN_MINT_SATS,
+        });
+        return new OnchainSpend(
+            this.client,
+            [
+                {
+                    contract: this.contract,
+                    fn: "split",
+                    args: [params.side === "long" ? 0n : 1n, params.splitSats, params.ownerSig],
+                    coin,
+                },
+            ],
+            [
+                { script: this.contract.pkScript, amount: params.splitSats },
+                { script: this.contract.pkScript, amount: rem },
+            ],
+            [statePacket(encodeShardState(state))],
+        );
+    }
+
+    /** Permissionlessly merge two shards with identical owners into one shard. */
+    merge(coin0: ShardCoin, coin1: ShardCoin, state: ShardState): OnchainSpend {
+        const total = coin0.value + coin1.value;
+        assertValid("merge", {
+            coin0: coin0.value >= MIN_MINT_SATS,
+            coin1: coin1.value >= MIN_MINT_SATS,
+            total: total <= MAX_SATS,
+        });
+        return new OnchainSpend(
+            this.client,
+            [
+                { contract: this.contract, fn: "merge", args: [], coin: coin0 },
+                { contract: this.contract, fn: "merge", args: [], coin: coin1 },
+            ],
+            [{ script: this.contract.pkScript, amount: total }],
+            [statePacket(encodeShardState(state))],
+        );
+    }
+
+    /** Single-shard oracle-free early close signed by both `longPk` and `shortPk`. */
+    burn(
+        coin: ShardCoin,
+        params: {
+            longOutSats: bigint;
+            longScript: Uint8Array;
+            shortOutSats: bigint;
+            shortScript: Uint8Array;
+            longSig: Uint8Array;
+            shortSig: Uint8Array;
+        },
+    ): OnchainSpend {
+        assertValid("burn", {
+            longOutSats: params.longOutSats >= 0n,
+            shortOutSats: params.shortOutSats >= 0n,
+            total: params.longOutSats + params.shortOutSats <= coin.value,
+        });
+        const outputs = pairOutputs(
+            params.longOutSats,
+            params.longScript,
+            params.shortOutSats,
+            params.shortScript,
+        );
+        return new OnchainSpend(
+            this.client,
+            [
+                {
+                    contract: this.contract,
+                    fn: "burn",
+                    args: [
+                        params.longOutSats,
+                        spkArg(params.longScript),
+                        params.shortOutSats,
+                        spkArg(params.shortScript),
+                        params.longSig,
+                        params.shortSig,
+                    ],
+                    coin,
+                },
+            ],
+            outputs,
+        );
+    }
+
+    /**
+     * Cross-counterparty fungible pair burn: burns Long from `coin0` and Short from `coin1`,
+     * re-pairing `state1.long` with `state0.short` on output 0 while releasing `coin0.value` sats.
+     */
+    netBurn(
+        coin0: ShardCoin,
+        state0: ShardState,
+        coin1: ShardCoin,
+        state1: ShardState,
+        params: {
+            longOutSats: bigint;
+            longScript: Uint8Array;
+            shortOutSats: bigint;
+            shortScript: Uint8Array;
+            longSig: Uint8Array;
+            shortSig: Uint8Array;
+        },
+    ): OnchainSpend {
+        assertValid("netBurn", {
+            matchingSize: coin0.value === coin1.value && coin0.value >= MIN_MINT_SATS,
+            longOutSats: params.longOutSats >= 0n,
+            shortOutSats: params.shortOutSats >= 0n,
+            total: params.longOutSats + params.shortOutSats <= coin0.value,
+        });
+        const survivingState: ShardState = {
+            longPk: state1.longPk,
+            longProgram: state1.longProgram,
+            shortPk: state0.shortPk,
+            shortProgram: state0.shortProgram,
+        };
+        const args: arkade.ArkadeNestedValue[] = [
+            params.longOutSats,
+            spkArg(params.longScript),
+            params.shortOutSats,
+            spkArg(params.shortScript),
+            params.longSig,
+            params.shortSig,
+        ];
+        const outputs: TxOutput[] = [
+            { script: this.contract.pkScript, amount: coin0.value },
+            ...pairOutputs(
+                params.longOutSats,
+                params.longScript,
+                params.shortOutSats,
+                params.shortScript,
+            ),
+        ];
+        return new OnchainSpend(
+            this.client,
+            [
+                { contract: this.contract, fn: "netBurn", args, coin: coin0 },
+                { contract: this.contract, fn: "netBurn", args, coin: coin1 },
+            ],
+            outputs,
+            [statePacket(encodeShardState(survivingState))],
+        );
+    }
+
+    /**
+     * Permissionless post-expiry settlement with one DIA print and any 2-of-3 oracle signatures.
+     * Deducts `feeSats` (default `terms.maxSettleFeeSats`, 0 if paying via foreign fee input).
+     */
+    settle(
+        coin: ShardCoin,
+        state: ShardState,
+        print: DiaPrint,
+        quorum: readonly [QuorumSignature, QuorumSignature],
+        feeSats = this.terms.maxSettleFeeSats,
+    ): OnchainSpend {
+        const [qA, qB] = quorum;
+        assertValid("quorum", {
+            distinct: qA.oracle !== qB.oracle,
+            feeSats: feeSats >= 0n && feeSats <= this.terms.maxSettleFeeSats,
+        });
+        const [first, second] = qA.oracle < qB.oracle ? [qA, qB] : [qB, qA];
+        const split = settlePayouts(this.terms, centsOf(print.price), coin.value, feeSats);
+        const outputs = pairOutputs(
+            split.longSats,
+            p2trScript(state.longProgram),
+            split.shortSats,
+            p2trScript(state.shortProgram),
+        );
+        const spend = new OnchainSpend(
+            this.client,
+            [
+                {
+                    contract: this.contract,
+                    fn: "settle",
+                    args: [
+                        print.price,
+                        print.time,
+                        print.nonce,
+                        print.intentExpiry,
+                        BigInt(print.key),
+                        print.signature,
+                        BigInt(first.oracle),
+                        first.signature,
+                        BigInt(second.oracle),
+                        second.signature,
+                    ],
+                    coin,
+                },
+            ],
+            outputs,
+        );
+        return feeSats > 0n ? spend.fee(feeSats) : spend;
+    }
+
+    /** Permissionless L1 CSV clock refresh preserving exact script, value, and state packet. */
+    refresh(coin: ShardCoin, state: ShardState): OnchainSpend {
+        return new OnchainSpend(
+            this.client,
+            [{ contract: this.contract, fn: "refresh", args: [], coin }],
+            [{ script: this.contract.pkScript, amount: coin.value }],
+            [statePacket(encodeShardState(state))],
+        );
+    }
+}
+
+function pairOutputs(
+    longSats: bigint,
+    longScript: Uint8Array,
+    shortSats: bigint,
+    shortScript: Uint8Array,
+): TxOutput[] {
+    const out: TxOutput[] = [];
+    if (longSats > 0n) out.push({ script: longScript, amount: longSats });
+    if (shortSats > 0n) out.push({ script: shortScript, amount: shortSats });
+    return out;
+}
+
+function spkArg(script: Uint8Array) {
+    return { program: scriptProgram(script), version: 1n };
+}
+
+function scriptBytes(script: Uint8Array): Uint8Array {
+    return Uint8Array.from([1, ...scriptProgram(script)]);
+}
+
+function outpointBytes(coin: Pick<ShardCoin, "txid" | "vout">): Uint8Array {
+    const out = new Uint8Array(36);
+    out.set(Uint8Array.from(hex.decode(coin.txid)).reverse(), 0);
+    new DataView(out.buffer).setUint32(32, coin.vout, true);
+    return out;
+}
+
+function u64LE(n: bigint): Uint8Array {
+    const out = new Uint8Array(8);
+    new DataView(out.buffer).setBigUint64(0, n, true);
+    return out;
+}
+
+function utf8(s: string): Uint8Array {
+    return new TextEncoder().encode(s);
+}
+
+function concat(...parts: Uint8Array[]): Uint8Array {
+    const total = parts.reduce((sum, p) => sum + p.length, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const p of parts) {
+        out.set(p, offset);
+        offset += p.length;
+    }
+    return out;
+}
+
+function assertTerms(client: arkade.Arkade, terms: ShardTerms): void {
+    assertPayoffTerms(terms);
+    const operatorDelay = client.operatorExitDelay;
+    const allKeys = [...terms.oraclePks, ...terms.backupPks];
+    assertValid("shard terms", {
+        expiry: terms.expiry > 1_800n && terms.expiry % 300n === 0n,
+        oraclePks: distinct(terms.oraclePks),
+        backupPks: distinct(terms.backupPks),
+        distinctRoles: distinct(allKeys),
+        maxSettleFeeSats:
+            terms.maxSettleFeeSats >= 0n && terms.maxSettleFeeSats < MIN_MINT_SATS - DUST_SATS,
+        emergencyDelaySeconds:
+            operatorDelay !== undefined && terms.emergencyDelaySeconds >= operatorDelay,
+    });
+}
+
+function distinct(keys: readonly Uint8Array[]): boolean {
+    return new Set(keys.map((k) => k.join())).size === keys.length;
+}
+
+function csvSequence(seconds: bigint): bigint {
+    return BigInt(timelockToSequence({ type: "seconds", value: seconds }));
+}
