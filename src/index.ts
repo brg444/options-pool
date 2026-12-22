@@ -42,3 +42,9 @@ export {
     type Side,
 } from "./shard";
 export { CONFIRMATIONS } from "./timelock";
+export {
+    MIN_VTXO_MINT_SATS,
+    OptionShardVtxo,
+    type ReboardParty,
+    type VtxoShardTerms,
+} from "./vtxo-shard";

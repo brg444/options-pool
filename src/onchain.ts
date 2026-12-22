@@ -253,7 +253,11 @@ export function statePacket(stateBytes: Uint8Array): UnknownPacket {
  * The digest `checkSig` verifies inside an Arkade Script: BIP342's SIGHASH_DEFAULT message over
  * the transaction with every Emulator packet witness removed, under Arkade's own tag.
  */
-function arkadeSighash(masked: Transaction, vin: number, leafScript: Uint8Array): Uint8Array {
+export function arkadeSighash(
+    masked: Transaction,
+    vin: number,
+    leafScript: Uint8Array,
+): Uint8Array {
     const prevouts: Uint8Array[] = [];
     const amounts: Uint8Array[] = [];
     const scripts: Uint8Array[] = [];

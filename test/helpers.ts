@@ -209,3 +209,61 @@ export async function runOnchain(
         vi.useRealTimers();
     }
 }
+
+/** Execute every covenant input of an offchain `ArkadeTransactionBuilder` (with checkpoints) in `@arkade-os/vm`. */
+export async function runOffchain(
+    contract: arkade.ArkadeContract,
+    fnNames: string | readonly string[],
+    builtOrBuilder:
+        | arkade.ArkadeTransactionBuilder
+        | { arkTx: Transaction; checkpoints: Transaction[] },
+    now: bigint,
+): Promise<ExecuteResult[]> {
+    const { arkTx, checkpoints } =
+        "build" in builtOrBuilder ? await builtOrBuilder.build() : builtOrBuilder;
+    const packet = Extension.fromTx(arkTx).getPacketByType(EmulatorPacket.PACKET_TYPE);
+    if (!packet) throw new Error("missing EmulatorPacket on arkTx");
+
+    const prevouts = checkpoints.map((checkpoint) => {
+        const inp = checkpoint.getInput(0);
+        const parentTxid = hex.encode(inp.txid ?? new Uint8Array());
+        const source = sources.get(parentTxid);
+        const coin = source?.getOutput(inp.index ?? 0);
+        if (!source || !coin?.script || coin.amount === undefined) {
+            throw new Error(`unknown offchain prevout ${parentTxid}:${inp.index}`);
+        }
+        return {
+            amount: coin.amount,
+            script: hex.encode(coin.script),
+            arkTx: hex.encode(source.unsignedTx),
+        };
+    });
+
+    const entries = EmulatorPacket.fromBytes(packet.serialize()).entries.sort(
+        (a, b) => a.vin - b.vin,
+    );
+    const names = typeof fnNames === "string" ? entries.map(() => fnNames) : fnNames;
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Number(now) * 1000);
+    try {
+        const results: ExecuteResult[] = [];
+        for (const [idx, entry] of entries.entries()) {
+            const leaf = contract.vtxoScript.functionByName(names[idx]!);
+            if (!leaf) throw new Error(`unknown function leaf ${names[idx]}`);
+            results.push(
+                await execute({
+                    script: hex.encode(entry.script),
+                    leaf: hex.encode(leaf.leafScript),
+                    stack: RawWitness.decode(entry.witness ?? Uint8Array.of(0)).map(hex.encode),
+                    tx: hex.encode(arkTx.unsignedTx),
+                    inputIndex: entry.vin,
+                    prevouts,
+                }),
+            );
+        }
+        return results;
+    } finally {
+        vi.useRealTimers();
+    }
+}
