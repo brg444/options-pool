@@ -315,6 +315,30 @@ describe("FundingCoin", () => {
             }
         });
 
+        it("rejects change or extra outputs to the deposit address even on unfunded spends", () => {
+            const locked = shard.funding.contract.pkScript;
+            const coin = mintShardCoin(contract.pkScript, 100_000n, state);
+            const sig = new Uint8Array(64);
+            const burnParams = {
+                longOutSats: 50_000n,
+                longScript: p2trScript(ALICE.publicKey),
+                shortOutSats: 40_000n,
+                shortScript: p2trScript(BOB.publicKey),
+                deadline: NOW,
+                longSig: sig,
+                shortSig: sig,
+            };
+            expect(() => shard.burn(coin, burnParams).change(locked).fee(500n).build()).toThrow(
+                "contract address",
+            );
+            expect(() => shard.burn(coin, burnParams).to(locked, 9_500n).fee(500n).build()).toThrow(
+                "contract address",
+            );
+            expect(() =>
+                shard.burn(coin, burnParams).change(p2trScript(BOB.publicKey)).fee(500n).build(),
+            ).not.toThrow();
+        });
+
         describe("rejects a payout to an address that would lock it, without the SDK's check", () => {
             const raw = new OptionShard(client, TERMS);
             Object.assign(raw, { assertPayable() {} });

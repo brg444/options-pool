@@ -58,6 +58,7 @@ export class OnchainSpend {
         readonly covenantInputs: readonly CovenantInputSpec[],
         readonly baseOutputs: readonly TxOutput[],
         readonly extraPackets: readonly ExtensionPacket[] = [],
+        readonly reservedScripts: readonly Uint8Array[] = [],
     ) {}
 
     /**
@@ -139,7 +140,10 @@ export class OnchainSpend {
         }
 
         // A plain payment there has no state or owner packet, so nobody could spend it.
-        const own = new Set(inputs.map(({ contract }) => hex.encode(contract.pkScript)));
+        const own = new Set([
+            ...inputs.map(({ contract }) => hex.encode(contract.pkScript)),
+            ...this.reservedScripts.map((script) => hex.encode(script)),
+        ]);
         for (const { script } of outputs.slice(this.baseOutputs.length)) {
             if (own.has(hex.encode(script))) throw new Error("output pays a contract address");
         }

@@ -295,6 +295,22 @@ export class OptionShard {
         assertValid(what, { depositAddress: programs.every((p) => p.join() !== reserved) });
     }
 
+    /** Build an `OnchainSpend` that also guards against paying this series's deposit address. */
+    private spend(
+        covenantInputs: readonly {
+            contract: arkade.ArkadeContract;
+            fn: string;
+            args: arkade.ArkadeNestedValue[];
+            coin: ShardCoin;
+        }[],
+        baseOutputs: readonly TxOutput[],
+        extraPackets: readonly ReturnType<typeof statePacket>[] = [],
+    ): OnchainSpend {
+        return new OnchainSpend(this.client, covenantInputs, baseOutputs, extraPackets, [
+            this.funding.contract.pkScript,
+        ]);
+    }
+
     /** Direct owner-signed transfer of one side to `(newPk, newProgram)` without counterparty online. */
     transfer(
         coin: ShardCoin,
@@ -312,8 +328,7 @@ export class OptionShard {
                 : { ...state, shortPk: params.newPk, shortProgram: params.newProgram };
         this.assertPayable("transfer", params.newProgram);
         const dummySeller = p2trScript(params.newProgram);
-        return new OnchainSpend(
-            this.client,
+        return this.spend(
             [
                 {
                     contract: this.contract,
@@ -361,8 +376,7 @@ export class OptionShard {
                 ? { ...state, longPk: params.buyerPk, longProgram: params.buyerProgram }
                 : { ...state, shortPk: params.buyerPk, shortProgram: params.buyerProgram };
         this.assertPayable("sale", params.buyerProgram, scriptProgram(params.sellerScript));
-        return new OnchainSpend(
-            this.client,
+        return this.spend(
             [
                 {
                     contract: this.contract,
@@ -397,8 +411,7 @@ export class OptionShard {
         assertValid("split", {
             splitSats: params.splitSats >= this.minShardSats && rem >= this.minShardSats,
         });
-        return new OnchainSpend(
-            this.client,
+        return this.spend(
             [
                 {
                     contract: this.contract,
@@ -430,8 +443,7 @@ export class OptionShard {
             coin1: coin1.value >= MIN_MINT_SATS,
             total: total <= MAX_SATS,
         });
-        return new OnchainSpend(
-            this.client,
+        return this.spend(
             [
                 { contract: this.contract, fn: "merge", args, coin: coin0 },
                 { contract: this.contract, fn: "merge", args, coin: coin1 },
@@ -472,8 +484,7 @@ export class OptionShard {
             params.shortOutSats,
             params.shortScript,
         );
-        return new OnchainSpend(
-            this.client,
+        return this.spend(
             [
                 {
                     contract: this.contract,
@@ -550,8 +561,7 @@ export class OptionShard {
                 params.shortScript,
             ),
         ];
-        return new OnchainSpend(
-            this.client,
+        return this.spend(
             [
                 { contract: this.contract, fn: "netBurn", args, coin: coin0 },
                 { contract: this.contract, fn: "netBurn", args, coin: coin1 },
@@ -586,8 +596,7 @@ export class OptionShard {
             split.shortSats,
             p2trScript(state.shortProgram),
         );
-        const spend = new OnchainSpend(
-            this.client,
+        const spend = this.spend(
             [
                 {
                     contract: this.contract,
@@ -614,8 +623,7 @@ export class OptionShard {
 
     /** Owner-signed L1 CSV clock refresh preserving exact script, value, and state packet. */
     refresh(coin: ShardCoin, state: ShardState, side: Side, ownerSig: Uint8Array): OnchainSpend {
-        return new OnchainSpend(
-            this.client,
+        return this.spend(
             [
                 {
                     contract: this.contract,
