@@ -506,8 +506,10 @@ export class ListedVtxoSeries {
 
     /**
      * Renew a portfolio of listed VTXO lots concurrently via `reboard()`.
-     * Because each lot registers an independent 2-input BIP-322 intent, running with
-     * `concurrency = coins.length` (the default) lets `arkd` settle all lots in a single round.
+     *
+     * Because each lot registers an independent 2-input BIP-322 intent with its own MuSig2
+     * tree-signing session, `concurrency` defaults to `4` (keeping per-round JS tree-signing work
+     * well inside `arkd`'s round stage timeout) and retries transient round aborts (`retries = 2`).
      */
     async reboardAll(
         coins: readonly VirtualCoin[],
@@ -519,16 +521,18 @@ export class ListedVtxoSeries {
             coin: VirtualCoin,
             index: number,
         ) => Uint8Array,
-        opts: { concurrency?: number; signal?: AbortSignal } = {},
+        opts: { concurrency?: number; retries?: number; signal?: AbortSignal } = {},
     ): Promise<{
         results: { coin: VirtualCoin; commitmentTxid: string; intentId: string }[];
         commitmentTxids: string[];
     }> {
         this.admitCoins(coins);
         const stateList = resolveStates(coins.length, states);
-        const concurrency = opts.concurrency ?? coins.length;
+        const concurrency = opts.concurrency ?? 4;
+        const retries = opts.retries ?? 2;
         assertValid("reboardAll", {
             concurrency: Number.isInteger(concurrency) && concurrency >= 1,
+            retries: Number.isInteger(retries) && retries >= 0,
         });
 
         const results: { coin: VirtualCoin; commitmentTxid: string; intentId: string }[] =
@@ -538,14 +542,26 @@ export class ListedVtxoSeries {
             while (next < coins.length) {
                 const i = next++;
                 const coin = coins[i];
-                const res = await this.shard.reboard(
-                    coin,
-                    stateList[i],
-                    partyIdx,
-                    (digest, proof) => sign(digest, proof, coin, i),
-                    { signal: opts.signal },
-                );
-                results[i] = { coin, ...res };
+                let lastError: unknown;
+                for (let attempt = 0; attempt <= retries; attempt++) {
+                    try {
+                        const res = await this.shard.reboard(
+                            coin,
+                            stateList[i],
+                            partyIdx,
+                            (digest, proof) => sign(digest, proof, coin, i),
+                            { signal: opts.signal },
+                        );
+                        results[i] = { coin, ...res };
+                        lastError = undefined;
+                        break;
+                    } catch (err) {
+                        lastError = err;
+                        if (opts.signal?.aborted || attempt === retries) throw err;
+                        await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+                    }
+                }
+                if (lastError !== undefined) throw lastError;
             }
         };
         const workers = Math.min(concurrency, coins.length);

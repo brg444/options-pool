@@ -325,15 +325,17 @@ describe("Fixed-lot OptionShardVtxo multi-lot benchmark (arkd v0.9.29)", () => {
             `netBurn 5 pairs (5 arkTxs, conc=5, 50k freed): ${netBurnMs} ms (${(netBurnMs / 5).toFixed(0)} ms/pair)`,
         );
 
-        // 4. Concurrent Arkade round batch renewal (`reboardAll`) of the remaining 10 lots in ONE round!
+        // 4. Concurrent Arkade round batch renewal (`reboardAll`) of the remaining 10 lots (conc=4).
         const toRenew = mint20.coins.slice(10, 20);
         const tReboard = performance.now();
-        const reboardRes = await openListed.reboardAll(toRenew, stateMB, 0, (d) => sign(d, mm));
+        const reboardRes = await openListed.reboardAll(toRenew, stateMB, 0, (d) => sign(d, mm), {
+            concurrency: 4,
+        });
         const reboardMs = Math.round(performance.now() - tReboard);
         expect(reboardRes.results.length).toBe(10);
         expect(reboardRes.commitmentTxids.length).toBeGreaterThanOrEqual(1);
         metrics.push(
-            `reboardAll 10 lots (conc=10): ${reboardMs} ms across ${reboardRes.commitmentTxids.length} commitment tx(s)`,
+            `reboardAll 10 lots (conc=4): ${reboardMs} ms (${(reboardMs / 10).toFixed(0)} ms/lot) across ${reboardRes.commitmentTxids.length} commitment tx(s)`,
         );
 
         // 5. Post-expiry settlement throughput: mint 25 expired lots in 1 tx and settle all 25!
