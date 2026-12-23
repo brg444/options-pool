@@ -19,6 +19,8 @@ export {
 export {
     compareShardRegrouping,
     DUST_SATS,
+    defaultSettleFeeSats,
+    type L1SettlementFunding,
     type LotAllocation,
     longPayoff,
     MAX_PRICE_CENTS,
@@ -31,6 +33,8 @@ export {
     minViableCollateralSats,
     planStandardLots,
     type RegroupingComparison,
+    type RegroupingOptions,
+    type RegroupingTotals,
     SeriesKind,
     type SeriesPayoffTerms,
     type SettlementSplit,
