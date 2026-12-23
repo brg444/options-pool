@@ -98,10 +98,23 @@ async function sleep(ms: number): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function faucetOffchain(address: string, sats: bigint): void {
-    execSync(
-        `docker exec ${ARKD_CONTAINER} ark send --to ${address} --amount ${sats} --password secret`,
-        { timeout: 30_000 },
+async function faucetOffchain(address: string, sats: bigint): Promise<void> {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 8; attempt++) {
+        try {
+            execSync(
+                `docker exec ${ARKD_CONTAINER} ark send --to ${address} --amount ${sats} --password secret`,
+                { timeout: 30_000, encoding: "utf8", stdio: "pipe" },
+            );
+            return;
+        } catch (err) {
+            lastError = err;
+            await sleep(1_000);
+        }
+    }
+    const e = lastError as { stdout?: string; stderr?: string; message?: string };
+    throw new Error(
+        `ark send (${sats} sats) failed after retries: ${e.stderr || e.stdout || e.message}`,
     );
 }
 
@@ -146,7 +159,7 @@ async function submitMint(
     state: ShardState,
 ): Promise<VirtualCoin> {
     const provider = new RestOperatorProvider(ARKD);
-    faucetOffchain(funder.address, collateralSats + 2_000n);
+    await faucetOffchain(funder.address, collateralSats + 2_000n);
     let coins: VirtualCoin[] = [];
     for (let attempt = 0; attempt < 40; attempt++) {
         const found = await vtxosAt(funder.pkScript);
@@ -254,7 +267,7 @@ describe("OptionShardVtxo offchain regtest end-to-end (arkd v0.9.29)", () => {
         // 3. Atomic offchain sell (`fillSale`): Carol sells Long to Dave for 3,000 sats
         // paid from Dave's ordinary DefaultVtxo (no FundingCoin, 0 confirmations).
         const salePrice = 3_000n;
-        faucetOffchain(dave.address, 5_000n);
+        await faucetOffchain(dave.address, 5_000n);
         const daveCoins = await vtxosAt(dave.pkScript);
         const daveShard = new OptionShardVtxo(await connect(dave.identity), openTerms);
         const saleRes = await daveShard

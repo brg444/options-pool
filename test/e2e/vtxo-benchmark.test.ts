@@ -97,10 +97,23 @@ async function sleep(ms: number): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function faucetOffchain(address: string, sats: bigint): void {
-    execSync(
-        `docker exec ${ARKD_CONTAINER} ark send --to ${address} --amount ${sats} --password secret`,
-        { timeout: 30_000 },
+async function faucetOffchain(address: string, sats: bigint): Promise<void> {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 8; attempt++) {
+        try {
+            execSync(
+                `docker exec ${ARKD_CONTAINER} ark send --to ${address} --amount ${sats} --password secret`,
+                { timeout: 30_000, encoding: "utf8", stdio: "pipe" },
+            );
+            return;
+        } catch (err) {
+            lastError = err;
+            await sleep(1_000);
+        }
+    }
+    const e = lastError as { stdout?: string; stderr?: string; message?: string };
+    throw new Error(
+        `ark send (${sats} sats) failed after retries: ${e.stderr || e.stdout || e.message}`,
     );
 }
 
@@ -167,7 +180,7 @@ async function submitMintLots(
 ): Promise<{ coins: VirtualCoin[]; txBytes: number; submitMs: number }> {
     const provider = new RestOperatorProvider(ARKD);
     const needed = listed.lotSats * BigInt(contracts);
-    faucetOffchain(funder.address, needed + 5_000n);
+    await faucetOffchain(funder.address, needed + 5_000n);
     let coins: VirtualCoin[] = [];
     for (let attempt = 0; attempt < 60; attempt++) {
         const { vtxos } = await indexer.getVtxos({
