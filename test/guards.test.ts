@@ -168,13 +168,21 @@ async function failsAtIndex(
                   {
                       contract,
                       fn: "merge",
-                      args: [0n, sign(shard.mergeDigest(c0, c1, "long"), ALICE)],
+                      args: [
+                          DEADLINE,
+                          sign(shard.mergeDigest(c0, c1, DEADLINE), ALICE),
+                          sign(shard.mergeDigest(c0, c1, DEADLINE), BOB),
+                      ],
                       coin: c0,
                   },
                   {
                       contract,
                       fn: "merge",
-                      args: [0n, sign(shard.mergeDigest(c0, c1, "long"), ALICE)],
+                      args: [
+                          DEADLINE,
+                          sign(shard.mergeDigest(c0, c1, DEADLINE), ALICE),
+                          sign(shard.mergeDigest(c0, c1, DEADLINE), BOB),
+                      ],
                       coin: c1,
                   },
                   { contract, fn, args, coin },
@@ -605,39 +613,39 @@ describe("Step 3: guard coverage across OptionShard, FundingCoin, DiaCsfs and Se
         );
     });
 
-    it("split: rejects activeInputIndex != 0, side=2, locked > Q_MAX, split < MIN_MINT, split < feeFloor, forged sig, wrong outputs", async () => {
+    it("split: rejects activeInputIndex != 0, expired deadline, locked > Q_MAX, split < MIN_MINT, split < feeFloor, forged sigs, wrong outputs", async () => {
         const coin = mintShardCoin(contract.pkScript, 250_000n, state);
+        const okD = shard.splitDigest(coin, 100_000n, DEADLINE);
+        const okLong = sign(okD, ALICE);
+        const okShort = sign(okD, BOB);
 
-        // side = 2 with valid longPk sig over side=2
-        const dSide2 = sha256(
-            concat(
-                utf8("os/split/v1"),
-                spkBytes(contract.pkScript),
-                opBytes(coin),
-                Uint8Array.of(2),
-                u64LE(100_000n),
-            ),
+        // Expired pre-expiry deadline on valid split (isolates `split expired` from `series expired`)
+        const shortDl = NOW + 60n;
+        const shortD = shard.splitDigest(coin, 100_000n, shortDl);
+        const expiredSp = paid(
+            shard.split(coin, state, {
+                splitSats: 100_000n,
+                deadline: shortDl,
+                longSig: sign(shortD, ALICE),
+                shortSig: sign(shortD, BOB),
+            }),
         );
-        const badSide = paid(
-            new OnchainSpend(
-                client,
-                [{ contract, fn: "split", args: [2n, 100_000n, sign(dSide2, ALICE)], coin }],
-                [
-                    { script: contract.pkScript, amount: 100_000n },
-                    { script: contract.pkScript, amount: 150_000n },
-                ],
-                [statePkt(state)],
-            ),
-        );
-        expect((await runOnchain(badSide, contract, "split", NOW))[0]?.valid).toBe(false);
+        expect((await runOnchain(expiredSp, contract, "split", shortDl))[0]?.valid).toBe(false);
 
         // locked > Q_MAX
         const huge = mintShardCoin(contract.pkScript, 1_000_000_001n, state);
-        const hugeSig = sign(shard.splitDigest(huge, "long", 500_000_000n), ALICE);
+        const hugeD = shard.splitDigest(huge, 500_000_000n, DEADLINE);
         const badCap = paid(
             new OnchainSpend(
                 client,
-                [{ contract, fn: "split", args: [0n, 500_000_000n, hugeSig], coin: huge }],
+                [
+                    {
+                        contract,
+                        fn: "split",
+                        args: [500_000_000n, DEADLINE, sign(hugeD, ALICE), sign(hugeD, BOB)],
+                        coin: huge,
+                    },
+                ],
                 [
                     { script: contract.pkScript, amount: 500_000_000n },
                     { script: contract.pkScript, amount: 500_000_001n },
@@ -649,11 +657,18 @@ describe("Step 3: guard coverage across OptionShard, FundingCoin, DiaCsfs and Se
 
         // splitSats < MIN_MINT (99_999 / 150_001) and remainder < MIN_MINT (150_001 / 99_999)
         for (const s0 of [99_999n, 150_001n]) {
-            const sig = sign(shard.splitDigest(coin, "long", s0), ALICE);
+            const d = shard.splitDigest(coin, s0, DEADLINE);
             const sp = paid(
                 new OnchainSpend(
                     client,
-                    [{ contract, fn: "split", args: [0n, s0, sig], coin }],
+                    [
+                        {
+                            contract,
+                            fn: "split",
+                            args: [s0, DEADLINE, sign(d, ALICE), sign(d, BOB)],
+                            coin,
+                        },
+                    ],
                     [
                         { script: contract.pkScript, amount: s0 },
                         { script: contract.pkScript, amount: 250_000n - s0 },
@@ -665,17 +680,17 @@ describe("Step 3: guard coverage across OptionShard, FundingCoin, DiaCsfs and Se
         }
 
         // Non-SDK series with maxSettleFeeSats = 6_000 -> feeFloor = 120_000 (> MIN_MINT 100_000)
-        // With REAL ALICE signature for hiFee.pkScript -> ONLY `split fee floor` catches it!
+        // With REAL ALICE + BOB signatures for hiFee.pkScript -> ONLY `split fee floor` catches it!
         const hiFee = rawContract({ maxSettleFeeSats: 6_000n });
         const hiCoin = mintShardCoin(hiFee.pkScript, 250_000n, state);
         for (const s0 of [110_000n, 140_000n]) {
             const dHi = sha256(
                 concat(
-                    utf8("os/split/v1"),
+                    utf8("os/split/v2"),
                     spkBytes(hiFee.pkScript),
                     opBytes(hiCoin),
-                    Uint8Array.of(0),
                     u64LE(s0),
+                    u64LE(DEADLINE),
                 ),
             );
             const sp = paid(
@@ -685,7 +700,7 @@ describe("Step 3: guard coverage across OptionShard, FundingCoin, DiaCsfs and Se
                         {
                             contract: hiFee,
                             fn: "split",
-                            args: [0n, s0, sign(dHi, ALICE)],
+                            args: [s0, DEADLINE, sign(dHi, ALICE), sign(dHi, BOB)],
                             coin: hiCoin,
                         },
                     ],
@@ -701,20 +716,22 @@ describe("Step 3: guard coverage across OptionShard, FundingCoin, DiaCsfs and Se
             expect(res?.error).toContain("OP_VERIFY");
         }
 
-        // Forged owner sig on valid split
-        const forged = paid(
-            shard.split(coin, state, {
-                side: "long",
-                splitSats: 100_000n,
-                ownerSig: sign(shard.splitDigest(coin, "long", 100_000n), ATTACKER),
-            }),
-        );
-        const [rSig] = await runOnchain(forged, contract, "split", NOW);
-        expect(rSig?.valid).toBe(false);
-        expect(rSig?.error).toContain("OP_CHECKSIGFROMSTACK");
+        // Forged long sig and forged short sig on valid split
+        for (const bad of ["long", "short"] as const) {
+            const forged = paid(
+                shard.split(coin, state, {
+                    splitSats: 100_000n,
+                    deadline: DEADLINE,
+                    longSig: bad === "long" ? sign(okD, ATTACKER) : okLong,
+                    shortSig: bad === "short" ? sign(okD, ATTACKER) : okShort,
+                }),
+            );
+            const [rSig] = await runOnchain(forged, contract, "split", NOW);
+            expect(rSig?.valid).toBe(false);
+            expect(rSig?.error).toContain("OP_CHECKSIGFROMSTACK");
+        }
 
         // Wrong split 0 output and wrong split 1 output
-        const okSig = sign(shard.splitDigest(coin, "long", 100_000n), ALICE);
         for (const badIdx of [0, 1] as const) {
             const outs = [
                 { script: badIdx === 0 ? spk(ATTACKER) : contract.pkScript, amount: 100_000n },
@@ -723,7 +740,7 @@ describe("Step 3: guard coverage across OptionShard, FundingCoin, DiaCsfs and Se
             const sp = paid(
                 new OnchainSpend(
                     client,
-                    [{ contract, fn: "split", args: [0n, 100_000n, okSig], coin }],
+                    [{ contract, fn: "split", args: [100_000n, DEADLINE, okLong, okShort], coin }],
                     outs,
                     [statePkt(state)],
                 ),
@@ -735,7 +752,7 @@ describe("Step 3: guard coverage across OptionShard, FundingCoin, DiaCsfs and Se
         await failsAtIndex(
             1,
             "split",
-            [0n, 100_000n, okSig],
+            [100_000n, DEADLINE, okLong, okShort],
             coin,
             [
                 { script: contract.pkScript, amount: 100_000n },
@@ -746,7 +763,7 @@ describe("Step 3: guard coverage across OptionShard, FundingCoin, DiaCsfs and Se
         );
     });
 
-    it("merge: rejects wrong activeInputIndex, cross-series vin 1, mixed fn hash, q < MIN_MINT, total > Q_MAX", async () => {
+    it("merge: rejects wrong activeInputIndex, expired deadline, forged sigs, cross-series vin 1, mixed fn hash, q < MIN_MINT, total > Q_MAX", async () => {
         const other = new OptionShard(client, {
             ...TERMS,
             strikeCents: 6_000_000n,
@@ -754,13 +771,14 @@ describe("Step 3: guard coverage across OptionShard, FundingCoin, DiaCsfs and Se
         });
         const c0 = mintShardCoin(contract.pkScript, 100_000n, state);
         const c1Other = mintShardCoin(other.contract.pkScript, 100_000n, state);
-        const sig = sign(shard.mergeDigest(c0, c1Other, "long"), ALICE);
+        const crossD = shard.mergeDigest(c0, c1Other, DEADLINE);
+        const crossArgs = [DEADLINE, sign(crossD, ALICE), sign(crossD, BOB)];
         const crossSeries = paid(
             new OnchainSpend(
                 client,
                 [
-                    { contract, fn: "merge", args: [0n, sig], coin: c0 },
-                    { contract: other.contract, fn: "merge", args: [0n, sig], coin: c1Other },
+                    { contract, fn: "merge", args: crossArgs, coin: c0 },
+                    { contract: other.contract, fn: "merge", args: crossArgs, coin: c1Other },
                 ],
                 [{ script: contract.pkScript, amount: 200_000n }],
                 [statePkt(state)],
@@ -771,13 +789,39 @@ describe("Step 3: guard coverage across OptionShard, FundingCoin, DiaCsfs and Se
         );
 
         const c1Same = mintShardCoin(contract.pkScript, 100_000n, state);
-        const mSig = sign(shard.mergeDigest(c0, c1Same, "long"), ALICE);
+        const mD = shard.mergeDigest(c0, c1Same, DEADLINE);
+        const mLong = sign(mD, ALICE);
+        const mShort = sign(mD, BOB);
+        const mArgs = [DEADLINE, mLong, mShort];
+
+        // Expired pre-expiry deadline & forged short sig (isolates `merge expired` from `series expired`)
+        const shortMergeDl = NOW + 60n;
+        const shortMergeD = shard.mergeDigest(c0, c1Same, shortMergeDl);
+        const expiredMerge = paid(
+            shard.merge(c0, c1Same, state, {
+                deadline: shortMergeDl,
+                longSig: sign(shortMergeD, ALICE),
+                shortSig: sign(shortMergeD, BOB),
+            }),
+        );
+        expect((await runOnchain(expiredMerge, contract, "merge", shortMergeDl))[0]?.valid).toBe(
+            false,
+        );
+        const badShortMerge = paid(
+            shard.merge(c0, c1Same, state, {
+                deadline: DEADLINE,
+                longSig: mLong,
+                shortSig: sign(mD, ATTACKER),
+            }),
+        );
+        expect((await runOnchain(badShortMerge, contract, "merge", NOW))[0]?.valid).toBe(false);
+
         const rSig = sign(shard.refreshDigest(c1Same, "long"), ALICE);
         const mixed = paid(
             new OnchainSpend(
                 client,
                 [
-                    { contract, fn: "merge", args: [0n, mSig], coin: c0 },
+                    { contract, fn: "merge", args: mArgs, coin: c0 },
                     { contract, fn: "refresh", args: [0n, rSig], coin: c1Same },
                 ],
                 [{ script: contract.pkScript, amount: 200_000n }],
@@ -795,13 +839,14 @@ describe("Step 3: guard coverage across OptionShard, FundingCoin, DiaCsfs and Se
         ] as const) {
             const a = mintShardCoin(contract.pkScript, v0, state);
             const b = mintShardCoin(contract.pkScript, v1, state);
-            const s = sign(shard.mergeDigest(a, b, "long"), ALICE);
+            const d = shard.mergeDigest(a, b, DEADLINE);
+            const args = [DEADLINE, sign(d, ALICE), sign(d, BOB)];
             const sp = paid(
                 new OnchainSpend(
                     client,
                     [
-                        { contract, fn: "merge", args: [0n, s], coin: a },
-                        { contract, fn: "merge", args: [0n, s], coin: b },
+                        { contract, fn: "merge", args, coin: a },
+                        { contract, fn: "merge", args, coin: b },
                     ],
                     [{ script: contract.pkScript, amount: v0 + v1 }],
                     [statePkt(state)],
@@ -813,7 +858,7 @@ describe("Step 3: guard coverage across OptionShard, FundingCoin, DiaCsfs and Se
         await failsAtIndex(
             2,
             "merge",
-            [0n, mSig],
+            mArgs,
             c0,
             [{ script: contract.pkScript, amount: 200_000n }],
             [statePkt(state)],

@@ -669,11 +669,13 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
         // 1d. Split 300,000 -> 150,000 + 150,000.
         const coinDB: ShardCoin = { txid: txSaleId, vout: 0, value: 300_000n };
         const { input: depSplit } = await fundDeposit(funding, dave, 30_000n);
+        const splitD = liveShard.splitDigest(coinDB, 150_000n, dl);
         const txSplitId = await liveShard
             .split(coinDB, stateDB, {
-                side: "long",
                 splitSats: 150_000n,
-                ownerSig: sign(liveShard.splitDigest(coinDB, "long", 150_000n), dave),
+                deadline: dl,
+                longSig: sign(splitD, dave),
+                shortSig: sign(splitD, bob),
             })
             .fund(depSplit)
             .change(dave.payoutScript)
@@ -690,14 +692,13 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
         const half0: ShardCoin = { txid: txSplitId, vout: 0, value: 150_000n };
         const half1: ShardCoin = { txid: txSplitId, vout: 1, value: 150_000n };
         const { input: depMerge } = await fundDeposit(funding, dave, 30_000n);
+        const mergeD = liveShard.mergeDigest(half0, half1, dl);
         const txMergeId = await liveShard
-            .merge(
-                half0,
-                half1,
-                stateDB,
-                "long",
-                sign(liveShard.mergeDigest(half0, half1, "long"), dave),
-            )
+            .merge(half0, half1, stateDB, {
+                deadline: dl,
+                longSig: sign(mergeD, dave),
+                shortSig: sign(mergeD, bob),
+            })
             .fund(depMerge)
             .change(dave.payoutScript)
             .fee(10_000n)
@@ -848,15 +849,15 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
                 feeSats: 1_000n,
             });
             expect(await getMempoolEntry(decoy.txid)).toBeDefined();
+            const f3Dl = BigInt(Math.floor(Date.now() / 1000)) + 3_600n;
+            const f3D = openShard.mergeDigest(coin, decoy, f3Dl);
             await expectRejectsWith(
                 openShard
-                    .merge(
-                        coin,
-                        decoy,
-                        state,
-                        "short",
-                        sign(openShard.mergeDigest(coin, decoy, "short"), bob),
-                    )
+                    .merge(coin, decoy, state, {
+                        deadline: f3Dl,
+                        longSig: sign(f3D, alice),
+                        shortSig: sign(f3D, bob),
+                    })
                     .fund(dep)
                     .change(bob.payoutScript)
                     .fee(8_000n)
@@ -877,14 +878,14 @@ describe("OptionShard regtest end-to-end (arkd v0.9.29, mainnet relay rules)", (
                 feeSats: 1_000n,
             });
             expect(await getMempoolEntry(decoy.txid)).toBeDefined();
+            const f4Dl = BigInt(Math.floor(Date.now() / 1000)) + 3_600n;
+            const f4D = openShard.mergeDigest(coin, decoy, f4Dl);
             const tampered = openShard
-                .merge(
-                    coin,
-                    decoy,
-                    state,
-                    "short",
-                    sign(openShard.mergeDigest(coin, decoy, "short"), bob),
-                )
+                .merge(coin, decoy, state, {
+                    deadline: f4Dl,
+                    longSig: sign(f4D, alice),
+                    shortSig: sign(f4D, bob),
+                })
                 .fund(dep)
                 .change(bob.payoutScript)
                 .fee(8_000n)

@@ -17,18 +17,28 @@ export {
     type TxOutput,
 } from "./onchain";
 export {
+    compareShardRegrouping,
     DUST_SATS,
+    type LotAllocation,
     longPayoff,
     MAX_PRICE_CENTS,
     MAX_SATS,
     MAX_SETTLE_FEE_SATS,
     MIN_MINT_SATS,
     MIN_PAYOUT_SATS,
+    MIN_VTXO_PAYOUT_SATS,
+    maxLongPayoff,
+    minViableCollateralSats,
+    planStandardLots,
+    type RegroupingComparison,
     SeriesKind,
     type SeriesPayoffTerms,
     type SettlementSplit,
+    STANDARD_LOTS_SATS,
     settlePayouts,
+    settleVtxoPayouts,
     shortPayoff,
+    type VtxoSettlementSplit,
 } from "./payoff";
 export {
     decodeShardState,

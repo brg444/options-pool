@@ -196,24 +196,24 @@ export function buildShardDigestHelpers<Coin>(
                     u64LE(deadline),
                 ),
             ),
-        split: (coin: Coin, side: Side, splitSats: bigint) =>
+        split: (coin: Coin, splitSats: bigint, deadline: bigint) =>
             sha256(
                 concat(
                     utf8(tags.split),
                     shard,
                     resolveOutpoint(coin, "split"),
-                    sideByte(side),
                     u64LE(splitSats),
+                    u64LE(deadline),
                 ),
             ),
-        merge: (coin0: Coin, coin1: Coin, side: Side) =>
+        merge: (coin0: Coin, coin1: Coin, deadline: bigint) =>
             sha256(
                 concat(
                     utf8(tags.merge),
                     shard,
                     resolveOutpoint(coin0, "merge"),
                     resolveOutpoint(coin1, "merge"),
-                    sideByte(side),
+                    u64LE(deadline),
                 ),
             ),
         burn: (

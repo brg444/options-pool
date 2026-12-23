@@ -70,11 +70,13 @@ describe("post-expiry move lock (expiry - 1 accepted, expiry refused)", () => {
 
     it("split passes at expiry - 1 and fails at expiry", async () => {
         const coin = mintShardCoin(shard.contract.pkScript, 200_000n, sAB);
+        const d = shard.splitDigest(coin, 100_000n, futureDeadline);
         const spend = shard
             .split(coin, sAB, {
-                side: "long",
                 splitSats: 100_000n,
-                ownerSig: sign(shard.splitDigest(coin, "long", 100_000n), ALICE),
+                deadline: futureDeadline,
+                longSig: sign(d, ALICE),
+                shortSig: sign(d, BOB),
             })
             .fund(deposit(10_000n))
             .change(STRANGER)
@@ -86,8 +88,13 @@ describe("post-expiry move lock (expiry - 1 accepted, expiry refused)", () => {
     it("merge passes at expiry - 1 and fails at expiry", async () => {
         const c0 = mintShardCoin(shard.contract.pkScript, 100_000n, sAB);
         const c1 = mintShardCoin(shard.contract.pkScript, 100_000n, sAB);
+        const d = shard.mergeDigest(c0, c1, futureDeadline);
         const spend = shard
-            .merge(c0, c1, sAB, "long", sign(shard.mergeDigest(c0, c1, "long"), ALICE))
+            .merge(c0, c1, sAB, {
+                deadline: futureDeadline,
+                longSig: sign(d, ALICE),
+                shortSig: sign(d, BOB),
+            })
             .fund(deposit(10_000n))
             .change(STRANGER)
             .fee(1_000n);

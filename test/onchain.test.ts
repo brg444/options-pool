@@ -17,7 +17,11 @@ describe("OnchainSpend.build", () => {
         const shard = new OptionShard(client, TERMS);
         const coins = [1, 2].map(() => mintShardCoin(shard.contract.pkScript, 100_000n, state));
         const tx = shard
-            .merge(coins[0]!, coins[1]!, state, "long", new Uint8Array(64))
+            .merge(coins[0]!, coins[1]!, state, {
+                deadline: TERMS.expiry,
+                longSig: new Uint8Array(64),
+                shortSig: new Uint8Array(64),
+            })
             .anchor(false)
             .build();
         for (const vin of [0, 1]) {

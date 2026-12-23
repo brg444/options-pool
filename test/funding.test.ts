@@ -189,8 +189,16 @@ describe("FundingCoin", () => {
             it(`rejects a merge whose shard ${vin} skips the confirmation rule`, async () => {
                 const coins = [0, 1].map(() => mintShardCoin(contract.pkScript, 100_000n, state));
                 const [coin0, coin1] = [coins[0]!, coins[1]!];
-                const sig = schnorr.sign(shard.mergeDigest(coin0, coin1, "short"), BOB.secret);
-                const tx = shard.merge(coin0, coin1, state, "short", sig).anchor(false).build();
+                const deadline = NOW + 3_600n;
+                const d = shard.mergeDigest(coin0, coin1, deadline);
+                const tx = shard
+                    .merge(coin0, coin1, state, {
+                        deadline,
+                        longSig: schnorr.sign(d, ALICE.secret),
+                        shortSig: schnorr.sign(d, BOB.secret),
+                    })
+                    .anchor(false)
+                    .build();
                 const honest = await runOnchain(tx, contract, "merge", NOW);
                 expect(honest.every((res) => res.valid)).toBe(true);
                 tx.updateInput(vin, { sequence: 0xffffffff });

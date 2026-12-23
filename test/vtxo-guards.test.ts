@@ -480,65 +480,44 @@ describe("OptionShardVtxo guard coverage", () => {
         );
     });
 
-    it("split: rejects bad version, activeInputIndex, side, bounds, bad sig, bad child outputs", async () => {
-        const coin = toUtxo(mintShardCoin(shard.contract.pkScript, 10_000n, stateAB));
-        const sig = sign(shard.splitDigest(coin, "long", 4_000n), ALICE);
+    it("split: rejects bad version, activeInputIndex, expired deadline, bounds, bad sigs, bad child outputs", async () => {
+        const coin = toUtxo(mintShardCoin(shard.contract.pkScript, 25_000n, stateAB));
+        const d = shard.splitDigest(coin, 10_000n, DEADLINE);
+        const lSig = sign(d, ALICE);
+        const sSig = sign(d, BOB);
         const built = await shard
-            .split(coin, stateAB, { side: "long", splitSats: 4_000n, ownerSig: sig })
+            .split(coin, stateAB, {
+                splitSats: 10_000n,
+                deadline: DEADLINE,
+                longSig: lSig,
+                shortSig: sSig,
+            })
             .build();
         expect((await runOffchain(shard.contract, "split", built, NOW))[0].valid).toBe(true);
         expect(
             (await runOffchain(shard.contract, "split", asVersion(built, 2), NOW))[0].valid,
         ).toBe(false);
+        expect((await runOffchain(shard.contract, "split", built, DEADLINE))[0].valid).toBe(false);
 
         // Piggyback a second shard at vin 1 (isolates activeInputIndex == 0)
         const piggy = await piggybackSecondShard(
             "split",
-            [0n, 4_000n, sig],
+            [10_000n, DEADLINE, lSig, sSig],
             [coin],
             [
-                { script: shard.contract.pkScript, amount: 4_000n },
-                { script: shard.contract.pkScript, amount: 6_000n },
+                { script: shard.contract.pkScript, amount: 10_000n },
+                { script: shard.contract.pkScript, amount: 15_000n },
             ],
-            10_000n,
+            25_000n,
             encodeShardState(stateAB),
         );
         const piggyRes = await runOffchain(shard.contract, "split", piggy, NOW);
         expect(piggyRes[0].valid).toBe(true);
         expect(piggyRes[1].valid).toBe(false);
 
-        // Invalid side=2 with a VALID signature for side=2 (isolates `side == 0 || side == 1`)
-        const side2Digest = sha256(
-            concat(
-                utf8("os-vtxo/split/v1"),
-                scriptBytes(shard.contract.pkScript),
-                cpOutpoint(built, 0),
-                Uint8Array.of(2),
-                u64LE(4_000n),
-            ),
-        );
-        expect(
-            (
-                await runOffchain(
-                    shard.contract,
-                    "split",
-                    rawOffchain(
-                        "split",
-                        [2n, 4_000n, sign(side2Digest, ALICE)],
-                        coin,
-                        [
-                            { script: shard.contract.pkScript, amount: 4_000n },
-                            { script: shard.contract.pkScript, amount: 6_000n },
-                        ],
-                        encodeShardState(stateAB),
-                    ),
-                    NOW,
-                )
-            )[0].valid,
-        ).toBe(false);
-
         // locked > Q_MAX with valid splitSats (isolates `locked <= SeriesPayoffs.Q_MAX`)
         const huge = toUtxo(mintShardCoin(shard.contract.pkScript, 1_000_000_002n, stateAB));
+        const hugeD = shard.splitDigest(huge, 500_000_001n, DEADLINE);
         expect(
             (
                 await runOffchain(
@@ -546,11 +525,7 @@ describe("OptionShardVtxo guard coverage", () => {
                     "split",
                     rawOffchain(
                         "split",
-                        [
-                            0n,
-                            500_000_001n,
-                            sign(shard.splitDigest(huge, "long", 500_000_001n), ALICE),
-                        ],
+                        [500_000_001n, DEADLINE, sign(hugeD, ALICE), sign(hugeD, BOB)],
                         huge,
                         [
                             { script: shard.contract.pkScript, amount: 500_000_001n },
@@ -563,7 +538,8 @@ describe("OptionShardVtxo guard coverage", () => {
             )[0].valid,
         ).toBe(false);
 
-        // splitSats < MIN_VTXO_MINT
+        // splitSats < MIN_VTXO_MINT (10_000)
+        const smallD = shard.splitDigest(coin, 5_000n, DEADLINE);
         expect(
             (
                 await runOffchain(
@@ -571,11 +547,11 @@ describe("OptionShardVtxo guard coverage", () => {
                     "split",
                     rawOffchain(
                         "split",
-                        [0n, 500n, sign(shard.splitDigest(coin, "long", 500n), ALICE)],
+                        [5_000n, DEADLINE, sign(smallD, ALICE), sign(smallD, BOB)],
                         coin,
                         [
-                            { script: shard.contract.pkScript, amount: 500n },
-                            { script: shard.contract.pkScript, amount: 9_500n },
+                            { script: shard.contract.pkScript, amount: 5_000n },
+                            { script: shard.contract.pkScript, amount: 20_000n },
                         ],
                         encodeShardState(stateAB),
                     ),
@@ -584,16 +560,32 @@ describe("OptionShardVtxo guard coverage", () => {
             )[0].valid,
         ).toBe(false);
 
-        // Wrong signer
+        // Wrong long sig and wrong short sig
         expect(
             (
                 await runOffchain(
                     shard.contract,
                     "split",
                     shard.split(coin, stateAB, {
-                        side: "long",
-                        splitSats: 4_000n,
-                        ownerSig: sign(shard.splitDigest(coin, "long", 4_000n), BOB),
+                        splitSats: 10_000n,
+                        deadline: DEADLINE,
+                        longSig: sSig,
+                        shortSig: sSig,
+                    }),
+                    NOW,
+                )
+            )[0].valid,
+        ).toBe(false);
+        expect(
+            (
+                await runOffchain(
+                    shard.contract,
+                    "split",
+                    shard.split(coin, stateAB, {
+                        splitSats: 10_000n,
+                        deadline: DEADLINE,
+                        longSig: lSig,
+                        shortSig: lSig,
                     }),
                     NOW,
                 )
@@ -602,23 +594,37 @@ describe("OptionShardVtxo guard coverage", () => {
 
         // Wrong child 0 and child 1 outputs
         const bad0 = await shard
-            .split(coin, stateAB, { side: "long", splitSats: 4_000n, ownerSig: sig })
+            .split(coin, stateAB, {
+                splitSats: 10_000n,
+                deadline: DEADLINE,
+                longSig: lSig,
+                shortSig: sSig,
+            })
             .build();
-        bad0.arkTx.updateOutput(0, { amount: 3_999n });
+        bad0.arkTx.updateOutput(0, { amount: 9_999n });
         expect((await runOffchain(shard.contract, "split", bad0, NOW))[0].valid).toBe(false);
 
         const bad1 = await shard
-            .split(coin, stateAB, { side: "long", splitSats: 4_000n, ownerSig: sig })
+            .split(coin, stateAB, {
+                splitSats: 10_000n,
+                deadline: DEADLINE,
+                longSig: lSig,
+                shortSig: sSig,
+            })
             .build();
-        bad1.arkTx.updateOutput(1, { amount: 5_999n });
+        bad1.arkTx.updateOutput(1, { amount: 14_999n });
         expect((await runOffchain(shard.contract, "split", bad1, NOW))[0].valid).toBe(false);
     });
 
-    it("merge: rejects bad version, activeInputIndex, side, cross-series, mixed fn, bounds, bad sig, bad output", async () => {
-        const c0 = toUtxo(mintShardCoin(shard.contract.pkScript, 4_000n, stateAB));
-        const c1 = toUtxo(mintShardCoin(shard.contract.pkScript, 6_000n, stateAB));
-        const sig = sign(shard.mergeDigest(c0, c1, "long"), ALICE);
-        const built = await shard.merge(c0, c1, stateAB, "long", sig).build();
+    it("merge: rejects bad version, activeInputIndex, expired deadline, cross-series, mixed fn, bounds, bad sigs, bad output", async () => {
+        const c0 = toUtxo(mintShardCoin(shard.contract.pkScript, 10_000n, stateAB));
+        const c1 = toUtxo(mintShardCoin(shard.contract.pkScript, 15_000n, stateAB));
+        const d = shard.mergeDigest(c0, c1, DEADLINE);
+        const lSig = sign(d, ALICE);
+        const sSig = sign(d, BOB);
+        const built = await shard
+            .merge(c0, c1, stateAB, { deadline: DEADLINE, longSig: lSig, shortSig: sSig })
+            .build();
         expect((await runOffchain(shard.contract, "merge", built, NOW)).every((r) => r.valid)).toBe(
             true,
         );
@@ -627,14 +633,17 @@ describe("OptionShardVtxo guard coverage", () => {
                 (r) => !r.valid,
             ),
         ).toBe(true);
+        expect(
+            (await runOffchain(shard.contract, "merge", built, DEADLINE)).every((r) => !r.valid),
+        ).toBe(true);
 
         // Piggyback a third shard at vin 2 (vin 0 & 1 pass, vin 2 MUST fail activeInputIndex 0||1)
         const piggy = await piggybackSecondShard(
             "merge",
-            [0n, sig],
+            [DEADLINE, lSig, sSig],
             [c0, c1],
-            [{ script: shard.contract.pkScript, amount: 10_000n }],
-            5_000n,
+            [{ script: shard.contract.pkScript, amount: 25_000n }],
+            10_000n,
             encodeShardState(stateAB),
         );
         const piggyRes = await runOffchain(shard.contract, "merge", piggy, NOW);
@@ -642,63 +651,31 @@ describe("OptionShardVtxo guard coverage", () => {
         expect(piggyRes[1].valid).toBe(true);
         expect(piggyRes[2].valid).toBe(false);
 
-        // Invalid side=2 with a VALID signature for side=2 (isolates `side == 0 || side == 1`)
-        const side2Digest = sha256(
-            concat(
-                utf8("os-vtxo/merge/v1"),
-                scriptBytes(shard.contract.pkScript),
-                cpOutpoint(built, 0),
-                cpOutpoint(built, 1),
-                Uint8Array.of(2),
-            ),
-        );
-        expect(
-            (
-                await runOffchain(
-                    shard.contract,
-                    "merge",
-                    rawOffchain(
-                        "merge",
-                        [2n, sign(side2Digest, ALICE)],
-                        c0,
-                        [{ script: shard.contract.pkScript, amount: 10_000n }],
-                        encodeShardState(stateAB),
-                        [{ coin: c1 }],
-                    ),
-                    NOW,
-                )
-            ).every((r) => !r.valid),
-        ).toBe(true);
-
-        // Cross-series input 1 with a VALID signature over (c0, foreign) checkpoints so ONLY
-        // `same series` (and `same function` hash) rejects — we test `same series` by using
-        // a matching merge script on otherSeries (or testing vin 0 against foreign vin 1).
-        const foreign = toUtxo(mintShardCoin(otherSeries.contract.pkScript, 6_000n, stateAB));
+        // Cross-series input 1 with VALID dual signatures over (c0, foreign) checkpoints AND
+        // identical arkadeScriptHash so ONLY `same series` catches it.
+        const foreign = toUtxo(mintShardCoin(otherSeries.contract.pkScript, 15_000n, stateAB));
         const dummyCross = await rawOffchain(
             "merge",
-            [0n, sig],
+            [DEADLINE, lSig, sSig],
             c0,
-            [{ script: shard.contract.pkScript, amount: 10_000n }],
+            [{ script: shard.contract.pkScript, amount: 25_000n }],
             encodeShardState(stateAB),
             [{ coin: foreign, contract: otherSeries.contract }],
         ).build();
         const crossDigest = sha256(
             concat(
-                utf8("os-vtxo/merge/v1"),
+                utf8("os-vtxo/merge/v2"),
                 scriptBytes(shard.contract.pkScript),
                 cpOutpoint(dummyCross, 0),
                 cpOutpoint(dummyCross, 1),
-                Uint8Array.of(0),
+                u64LE(DEADLINE),
             ),
         );
-        const crossSig = sign(crossDigest, ALICE);
-        // To isolate `same series` from `same function`, build a cross-series tx where BOTH
-        // inputs carry the EXACT SAME arkadeScript (only input 1's scriptPubKey differs)!
         const crossBuilt = await rawOffchain(
             "merge",
-            [0n, crossSig],
+            [DEADLINE, sign(crossDigest, ALICE), sign(crossDigest, BOB)],
             c0,
-            [{ script: shard.contract.pkScript, amount: 10_000n }],
+            [{ script: shard.contract.pkScript, amount: 25_000n }],
             encodeShardState(stateAB),
             [{ coin: foreign, contract: otherSeries.contract }],
         ).build();
@@ -727,22 +704,22 @@ describe("OptionShardVtxo guard coverage", () => {
             )[0].valid,
         ).toBe(false);
 
-        // Mixed function hash (input 0 merge, input 1 split) WITH valid merge sig over actual checkpoints!
+        // Mixed function hash (input 0 merge, input 1 split) WITH valid dual merge sigs!
         const dummyMixed = await rawOffchain(
             "merge",
-            [0n, sig],
+            [DEADLINE, lSig, sSig],
             c0,
-            [{ script: shard.contract.pkScript, amount: 10_000n }],
+            [{ script: shard.contract.pkScript, amount: 25_000n }],
             encodeShardState(stateAB),
-            [{ coin: c1, fn: "split", args: [0n, 3_000n, sig] }],
+            [{ coin: c1, fn: "split", args: [10_000n, DEADLINE, lSig, sSig] }],
         ).build();
         const mixedDigest = sha256(
             concat(
-                utf8("os-vtxo/merge/v1"),
+                utf8("os-vtxo/merge/v2"),
                 scriptBytes(shard.contract.pkScript),
                 cpOutpoint(dummyMixed, 0),
                 cpOutpoint(dummyMixed, 1),
-                Uint8Array.of(0),
+                u64LE(DEADLINE),
             ),
         );
         expect(
@@ -752,11 +729,11 @@ describe("OptionShardVtxo guard coverage", () => {
                     ["merge", "split"],
                     rawOffchain(
                         "merge",
-                        [0n, sign(mixedDigest, ALICE)],
+                        [DEADLINE, sign(mixedDigest, ALICE), sign(mixedDigest, BOB)],
                         c0,
-                        [{ script: shard.contract.pkScript, amount: 10_000n }],
+                        [{ script: shard.contract.pkScript, amount: 25_000n }],
                         encodeShardState(stateAB),
-                        [{ coin: c1, fn: "split", args: [0n, 3_000n, sig] }],
+                        [{ coin: c1, fn: "split", args: [10_000n, DEADLINE, lSig, sSig] }],
                     ),
                     NOW,
                 )
@@ -764,18 +741,20 @@ describe("OptionShardVtxo guard coverage", () => {
         ).toBe(false);
 
         // Input below MIN_VTXO_MINT and total > Q_MAX
-        const tiny = toUtxo(mintShardCoin(shard.contract.pkScript, 500n, stateAB));
+        const tiny = toUtxo(mintShardCoin(shard.contract.pkScript, 5_000n, stateAB));
+        const tinyD = shard.mergeDigest(tiny, c1, DEADLINE);
         expect(
             (
                 await runOffchain(
                     shard.contract,
                     "merge",
-                    shard.merge(
+                    rawOffchain(
+                        "merge",
+                        [DEADLINE, sign(tinyD, ALICE), sign(tinyD, BOB)],
                         tiny,
-                        c1,
-                        stateAB,
-                        "long",
-                        sign(shard.mergeDigest(tiny, c1, "long"), ALICE),
+                        [{ script: shard.contract.pkScript, amount: 20_000n }],
+                        encodeShardState(stateAB),
+                        [{ coin: c1 }],
                     ),
                     NOW,
                 )
@@ -784,6 +763,7 @@ describe("OptionShardVtxo guard coverage", () => {
 
         const huge0 = toUtxo(mintShardCoin(shard.contract.pkScript, 600_000_000n, stateAB));
         const huge1 = toUtxo(mintShardCoin(shard.contract.pkScript, 600_000_000n, stateAB));
+        const hugeD = shard.mergeDigest(huge0, huge1, DEADLINE);
         expect(
             (
                 await runOffchain(
@@ -791,7 +771,7 @@ describe("OptionShardVtxo guard coverage", () => {
                     "merge",
                     rawOffchain(
                         "merge",
-                        [0n, sign(shard.mergeDigest(huge0, huge1, "long"), ALICE)],
+                        [DEADLINE, sign(hugeD, ALICE), sign(hugeD, BOB)],
                         huge0,
                         [{ script: shard.contract.pkScript, amount: 1_200_000_000n }],
                         encodeShardState(stateAB),
@@ -802,26 +782,40 @@ describe("OptionShardVtxo guard coverage", () => {
             ).every((r) => !r.valid),
         ).toBe(true);
 
-        // Wrong signer & tampered merged output
+        // Wrong long sig, wrong short sig, and tampered merged output
         expect(
             (
                 await runOffchain(
                     shard.contract,
                     "merge",
-                    shard.merge(
-                        c0,
-                        c1,
-                        stateAB,
-                        "long",
-                        sign(shard.mergeDigest(c0, c1, "long"), BOB),
-                    ),
+                    shard.merge(c0, c1, stateAB, {
+                        deadline: DEADLINE,
+                        longSig: sSig,
+                        shortSig: sSig,
+                    }),
+                    NOW,
+                )
+            ).every((r) => !r.valid),
+        ).toBe(true);
+        expect(
+            (
+                await runOffchain(
+                    shard.contract,
+                    "merge",
+                    shard.merge(c0, c1, stateAB, {
+                        deadline: DEADLINE,
+                        longSig: lSig,
+                        shortSig: lSig,
+                    }),
                     NOW,
                 )
             ).every((r) => !r.valid),
         ).toBe(true);
 
-        const badOut = await shard.merge(c0, c1, stateAB, "long", sig).build();
-        badOut.arkTx.updateOutput(0, { amount: 9_999n });
+        const badOut = await shard
+            .merge(c0, c1, stateAB, { deadline: DEADLINE, longSig: lSig, shortSig: sSig })
+            .build();
+        badOut.arkTx.updateOutput(0, { amount: 24_999n });
         expect(
             (await runOffchain(shard.contract, "merge", badOut, NOW)).every((r) => !r.valid),
         ).toBe(true);
@@ -1331,7 +1325,7 @@ describe("OptionShardVtxo guard coverage", () => {
                 { script: spk(MM), amount: 15_000n },
             ],
             survBytes,
-            [{ coin: n1, fn: "split", args: [0n, 5_000n, mmSig] }],
+            [{ coin: n1, fn: "split", args: [10_000n, DEADLINE, mmSig, mmSig] }],
         ).build();
         const mixedDigest = sha256(
             concat(
@@ -1369,7 +1363,7 @@ describe("OptionShardVtxo guard coverage", () => {
                             { script: spk(MM), amount: 15_000n },
                         ],
                         survBytes,
-                        [{ coin: n1, fn: "split", args: [0n, 5_000n, mmSig] }],
+                        [{ coin: n1, fn: "split", args: [10_000n, DEADLINE, mmSig, mmSig] }],
                     ),
                     NOW,
                 )
@@ -1557,14 +1551,16 @@ describe("OptionShardVtxo guard coverage", () => {
             )[0].valid,
         ).toBe(false);
 
-        // Shard below MIN_VTXO_MINT in enforceSettlement
+        // Shard below MIN_VTXO_MINT in enforceSettlement (bypassing SDK's settleVtxoPayouts guard)
         const tiny = toUtxo(mintShardCoin(shard.contract.pkScript, 500n, stateAB));
         expect(
             (
                 await runOffchain(
                     shard.contract,
                     "settleFallback",
-                    shard.settleFallback(tiny, stateAB, fbPrice, fbSigs),
+                    rawOffchain("settleFallback", [fbPrice, ...fbSigs], tiny, [
+                        { script: spk(BOB), amount: 500n },
+                    ]),
                     FALLBACK_AT,
                 )
             )[0].valid,

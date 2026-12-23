@@ -102,8 +102,8 @@ Each live shard UTXO holds `Q` sats (`100,000 <= Q <= 1,000,000,000`, i.e., `MIN
 | --- | --- | --- | --- |
 | `transfer` (`minSats == 0`) | 2 | shard (+ optional `FundingCoin`) | `ownerSig` on `os/transfer/v1`, `newProgram` aliases neither `shardSpk` nor `fundingProgram`, continuing shard `== Q` |
 | `transfer` (`minSats > 0`, `fillSale`) | 2 | shard (+ `FundingCoin`) | `sellerSig` on `os/sell/v1` with `deadline`, `minSats >= 330`, `sellerScript` aliases neither shard nor deposit, `outputs[1] >= minSats`, shard `== Q` |
-| `split` | 2 | shard (+ optional `FundingCoin`) | `ownerSig` on `os/split/v1`, both child shards `>= max(100_000, maxSettleFeeSats * 20)`, sum `== Q`, state unchanged |
-| `merge` | 2 | 2 shards (both `seq == 2`) (+ optional `FundingCoin`) | `ownerSig` on `os/merge/v1`, same series & `arkadeScriptHash`, identical state, merged shard `== Q0 + Q1 <= Q_MAX` |
+| `split` | 2 | shard (+ optional `FundingCoin`) | `longSig` + `shortSig` on `os/split/v2` (`deadline` checked), both child shards `>= max(100_000, maxSettleFeeSats * 20)`, sum `== Q`, state unchanged |
+| `merge` | 2 | 2 shards (both `seq == 2`) (+ optional `FundingCoin`) | `longSig` + `shortSig` on `os/merge/v2` (`deadline` checked), same series & `arkadeScriptHash`, identical state, merged shard `== Q0 + Q1 <= Q_MAX` |
 | `burn` | 2 | shard (+ optional `FundingCoin`) | Both `longPk` and `shortPk` sign joint `os/burn/v2` with `deadline`; payouts alias neither shard nor deposit |
 | `netBurn` | 2 | 2 shards (both `seq == 2`, `Q0 == Q1`) (+ optional `FundingCoin`) | `longPk0` and `shortPk1` sign joint `os/netburn/v2` with `deadline`; surviving shard `(Long1, Short0, Q0)` preserved without offline owners |
 | `settle` | **3 (TRUC)** | shard (`seq == 2` in SDK) (+ optional `FundingCoin`) | Permissionless from `expiry + 60` with DIA print + 2-of-3 quorum; exact 240-sat P2A anchor at `outputs[payouts]`; proportional fee sharing in 1-input mode (`240 <= fee <= min(maxSettleFeeSats, Q/20)`); full payouts in sponsored mode; `< 350` sats owed sweeps to the other side |

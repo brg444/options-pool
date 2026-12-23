@@ -132,8 +132,8 @@ describe("OptionShardVtxo (offchain VTXO pooled options)", () => {
         ).toThrow(/multiple of 512/);
     });
 
-    it("mints a small retail shard (1,000 sats) with packet 32", () => {
-        const funding = mintWalletVtxo(ALICE, 5_000n);
+    it("mints a small retail shard (10,000 sats) with packet 32", () => {
+        const funding = mintWalletVtxo(ALICE, 15_000n);
         const { arkTx, checkpoints } = shard.buildMintTx(
             [funding],
             MIN_VTXO_MINT_SATS,
@@ -143,7 +143,7 @@ describe("OptionShardVtxo (offchain VTXO pooled options)", () => {
         expect(arkTx.version).toBe(3);
         expect(checkpoints.length).toBe(1);
         expect(arkTx.getOutput(0).amount).toBe(MIN_VTXO_MINT_SATS);
-        expect(arkTx.getOutput(1).amount).toBe(4_000n);
+        expect(arkTx.getOutput(1).amount).toBe(5_000n);
         const pkt = Extension.fromTx(arkTx).getPacketByType(STATE_PACKET_TYPE);
         expect(pkt).not.toBeNull();
         expect(hex.encode(encodeShardState(decodeShardState(pkt!.serialize())))).toBe(
@@ -232,41 +232,49 @@ describe("OptionShardVtxo (offchain VTXO pooled options)", () => {
         expect(shortPaid.valid).toBe(false);
     });
 
-    it("splits and merges shards down to 1,000 sats and enforces bounds/owners", async () => {
-        const coin = toUtxo(mintShardCoin(shard.contract.pkScript, 10_000n, stateAB));
+    it("splits and merges shards down to 10,000 sats with dual consent and enforces bounds/owners", async () => {
+        const coin = toUtxo(mintShardCoin(shard.contract.pkScript, 25_000n, stateAB));
+        const splitD = shard.splitDigest(coin, 10_000n, deadline);
         const splitBuilt = await shard
             .split(coin, stateAB, {
-                side: "long",
-                splitSats: 4_000n,
-                ownerSig: sign(shard.splitDigest(coin, "long", 4_000n), ALICE),
+                splitSats: 10_000n,
+                deadline,
+                longSig: sign(splitD, ALICE),
+                shortSig: sign(splitD, BOB),
             })
             .build();
         const [splitRes] = await runOffchain(shard.contract, "split", splitBuilt, now);
         expect(splitRes.valid).toBe(true);
         recordTx(splitBuilt.arkTx);
 
-        const c0: arkade.Utxo = { txid: splitBuilt.arkTx.id, vout: 0, value: 4_000 };
-        const c1: arkade.Utxo = { txid: splitBuilt.arkTx.id, vout: 1, value: 6_000 };
+        const c0: arkade.Utxo = { txid: splitBuilt.arkTx.id, vout: 0, value: 10_000 };
+        const c1: arkade.Utxo = { txid: splitBuilt.arkTx.id, vout: 1, value: 15_000 };
+        const mergeD = shard.mergeDigest(c0, c1, deadline);
         const mergeRes = await runOffchain(
             shard.contract,
             "merge",
-            shard.merge(c0, c1, stateAB, "short", sign(shard.mergeDigest(c0, c1, "short"), BOB)),
+            shard.merge(c0, c1, stateAB, {
+                deadline,
+                longSig: sign(mergeD, ALICE),
+                shortSig: sign(mergeD, BOB),
+            }),
             now,
         );
         expect(mergeRes.every((r) => r.valid)).toBe(true);
 
         // Merging shards with mismatched owners refused.
-        const other = toUtxo(mintShardCoin(shard.contract.pkScript, 6_000n, makeState(CAROL, BOB)));
+        const other = toUtxo(
+            mintShardCoin(shard.contract.pkScript, 15_000n, makeState(CAROL, BOB)),
+        );
+        const badMergeD = shard.mergeDigest(c0, other, deadline);
         const badMergeRes = await runOffchain(
             shard.contract,
             "merge",
-            shard.merge(
-                c0,
-                other,
-                stateAB,
-                "short",
-                sign(shard.mergeDigest(c0, other, "short"), BOB),
-            ),
+            shard.merge(c0, other, stateAB, {
+                deadline,
+                longSig: sign(badMergeD, ALICE),
+                shortSig: sign(badMergeD, BOB),
+            }),
             now,
         );
         expect(badMergeRes.some((r) => !r.valid)).toBe(true);
@@ -449,22 +457,29 @@ describe("OptionShardVtxo (offchain VTXO pooled options)", () => {
         expect((await runOffchain(shard.contract, "transfer", trBuilt, exp))[0].valid).toBe(false);
 
         // split
-        const cSp = toUtxo(mintShardCoin(shard.contract.pkScript, 10_000n, stateAB));
+        const cSp = toUtxo(mintShardCoin(shard.contract.pkScript, 25_000n, stateAB));
+        const spD = shard.splitDigest(cSp, 10_000n, postDeadline);
         const spBuilt = await shard
             .split(cSp, stateAB, {
-                side: "long",
-                splitSats: 4_000n,
-                ownerSig: sign(shard.splitDigest(cSp, "long", 4_000n), ALICE),
+                splitSats: 10_000n,
+                deadline: postDeadline,
+                longSig: sign(spD, ALICE),
+                shortSig: sign(spD, BOB),
             })
             .build();
         expect((await runOffchain(shard.contract, "split", spBuilt, exp - 1n))[0].valid).toBe(true);
         expect((await runOffchain(shard.contract, "split", spBuilt, exp))[0].valid).toBe(false);
 
         // merge
-        const m0 = toUtxo(mintShardCoin(shard.contract.pkScript, 4_000n, stateAB));
-        const m1 = toUtxo(mintShardCoin(shard.contract.pkScript, 6_000n, stateAB));
+        const m0 = toUtxo(mintShardCoin(shard.contract.pkScript, 10_000n, stateAB));
+        const m1 = toUtxo(mintShardCoin(shard.contract.pkScript, 15_000n, stateAB));
+        const mgD = shard.mergeDigest(m0, m1, postDeadline);
         const mgBuilt = await shard
-            .merge(m0, m1, stateAB, "long", sign(shard.mergeDigest(m0, m1, "long"), ALICE))
+            .merge(m0, m1, stateAB, {
+                deadline: postDeadline,
+                longSig: sign(mgD, ALICE),
+                shortSig: sign(mgD, BOB),
+            })
             .build();
         expect(
             (await runOffchain(shard.contract, "merge", mgBuilt, exp - 1n)).every((r) => r.valid),
