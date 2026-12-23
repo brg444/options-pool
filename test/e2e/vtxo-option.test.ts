@@ -279,28 +279,29 @@ describe("OptionShardVtxo offchain regtest end-to-end (arkd v0.9.29)", () => {
         expect(await balanceAt(carol.pkScript)).toBe(salePrice);
         expect(await balanceAt(dave.pkScript)).toBe(2_000n);
 
-        // 4. Split 20,000 -> 8,000 + 12,000 offchain.
+        // 4. Split 20,000 -> 10,000 + 10,000 offchain (dual-signed by Dave and Bob).
+        const splitD = openShard.splitDigest(coinDB, 10_000n, dl);
         const splitRes = await openShard
             .split(coinDB, stateDB, {
-                side: "long",
-                splitSats: 8_000n,
-                ownerSig: sign(openShard.splitDigest(coinDB, "long", 8_000n), dave),
+                splitSats: 10_000n,
+                deadline: dl,
+                longSig: sign(splitD, dave),
+                shortSig: sign(splitD, bob),
             })
             .send();
         const half0 = await waitForVtxo(splitRes.txid, 0, openShard.contract.pkScript);
         const half1 = await waitForVtxo(splitRes.txid, 1, openShard.contract.pkScript);
-        expect(half0.value).toBe(8_000);
-        expect(half1.value).toBe(12_000);
+        expect(half0.value).toBe(10_000);
+        expect(half1.value).toBe(10_000);
 
-        // 5. Merge 8,000 + 12,000 -> 20,000 offchain.
+        // 5. Merge 10,000 + 10,000 -> 20,000 offchain (dual-signed by Dave and Bob).
+        const mergeD = openShard.mergeDigest(half0, half1, dl);
         const mergeRes = await openShard
-            .merge(
-                half0,
-                half1,
-                stateDB,
-                "long",
-                sign(openShard.mergeDigest(half0, half1, "long"), dave),
-            )
+            .merge(half0, half1, stateDB, {
+                deadline: dl,
+                longSig: sign(mergeD, dave),
+                shortSig: sign(mergeD, bob),
+            })
             .send();
         const merged = await waitForVtxo(mergeRes.txid, 0, openShard.contract.pkScript);
         expect(merged.value).toBe(20_000);

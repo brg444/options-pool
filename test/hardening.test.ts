@@ -291,14 +291,21 @@ describe("hardening", () => {
 
         it("H4: rejects a split below 20 times the settlement fee cap", async () => {
             const coin = mint();
-            const sig = sign(shard.splitDigest(coin, "short", 10_000n), BOB);
+            const d = shard.splitDigest(coin, 10_000n, DEADLINE);
+            const lSig = sign(d, ALICE);
+            const sSig = sign(d, BOB);
             expect(() =>
-                shard.split(coin, state, { side: "short", splitSats: 10_000n, ownerSig: sig }),
+                shard.split(coin, state, {
+                    splitSats: 10_000n,
+                    deadline: DEADLINE,
+                    longSig: lSig,
+                    shortSig: sSig,
+                }),
             ).toThrow("splitSats");
             const spend = paid(
                 new OnchainSpend(
                     client,
-                    [{ contract, fn: "split", args: [1n, 10_000n, sig], coin }],
+                    [{ contract, fn: "split", args: [10_000n, DEADLINE, lSig, sSig], coin }],
                     [
                         { script: contract.pkScript, amount: 10_000n },
                         { script: contract.pkScript, amount: 90_000n },
@@ -326,11 +333,18 @@ describe("hardening", () => {
 
         it("H4: rejects a split whose remainder is below 20 times the fee cap", async () => {
             const coin = mint();
-            const sig = sign(shard.splitDigest(coin, "short", 90_000n), BOB);
+            const d = shard.splitDigest(coin, 90_000n, DEADLINE);
             const spend = paid(
                 new OnchainSpend(
                     client,
-                    [{ contract, fn: "split", args: [1n, 90_000n, sig], coin }],
+                    [
+                        {
+                            contract,
+                            fn: "split",
+                            args: [90_000n, DEADLINE, sign(d, ALICE), sign(d, BOB)],
+                            coin,
+                        },
+                    ],
                     [
                         { script: contract.pkScript, amount: 90_000n },
                         { script: contract.pkScript, amount: 10_000n },
@@ -443,8 +457,14 @@ describe("hardening", () => {
 
         it("C1: rejects a merge signed by a stranger", async () => {
             const [coin0, coin1] = [mint(), mint()];
-            const sig = sign(shard.mergeDigest(coin0, coin1, "long"), ATTACKER);
-            const spend = paid(shard.merge(coin0, coin1, state, "long", sig));
+            const d = shard.mergeDigest(coin0, coin1, DEADLINE);
+            const spend = paid(
+                shard.merge(coin0, coin1, state, {
+                    deadline: DEADLINE,
+                    longSig: sign(d, ATTACKER),
+                    shortSig: sign(d, BOB),
+                }),
+            );
             await failsOn(spend, "merge", BEFORE_EXPIRY, "OP_CHECKSIGFROMSTACK");
         });
 
@@ -464,8 +484,15 @@ describe("hardening", () => {
             const params = { side: "long" as const, newPk, newProgram: newPk, ownerSig };
             await raised(shard.transfer(coin0, state, params), "transfer", "OP_NUMEQUALVERIFY");
 
-            const mergeSig = sign(shard.mergeDigest(coin0, coin1, "long"), ALICE);
-            await raised(shard.merge(coin0, coin1, state, "long", mergeSig), "merge");
+            const mergeD = shard.mergeDigest(coin0, coin1, DEADLINE);
+            await raised(
+                shard.merge(coin0, coin1, state, {
+                    deadline: DEADLINE,
+                    longSig: sign(mergeD, ALICE),
+                    shortSig: sign(mergeD, BOB),
+                }),
+                "merge",
+            );
 
             const [state0, state1] = [stateOf(MM, BOB), stateOf(ALEX, MM)];
             const [net0, net1] = [mint(state0), mint(state1)];
@@ -485,27 +512,21 @@ describe("hardening", () => {
             await raised(shard.netBurn(net0, state0, net1, state1, legs), "netBurn");
         });
 
-        for (const fn of ["refresh", "merge"] as const) {
-            it(`rejects a ${fn} whose side is neither Long nor Short`, async () => {
-                const coins = fn === "merge" ? [mint(), mint()] : [mint()];
-                // The digest the contract would check, so only the side rule can refuse it.
-                const message = coins.flatMap(({ txid, vout }) => [
-                    ...hex.decode(txid).reverse(),
-                    ...[vout, 0, 0, 0],
-                ]);
-                const tag = new TextEncoder().encode(`os/${fn}/v1`);
-                const program = contract.pkScript.slice(2);
-                const digest = sha256(Uint8Array.from([...tag, 1, ...program, ...message, 2]));
-                const args = [2n, sign(digest, ALICE)];
-                const amount = coins.reduce((sum, coin) => sum + coin.value, 0n);
-                const spend = new OnchainSpend(
-                    client,
-                    coins.map((coin) => ({ contract, fn, args, coin })),
-                    [{ script: contract.pkScript, amount }],
-                    [statePacket(state)],
-                );
-                await failsOn(paid(spend), fn, BEFORE_EXPIRY, "OP_VERIFY");
-            });
-        }
+        it("rejects a refresh whose side is neither Long nor Short", async () => {
+            const coin = mint();
+            // The digest the contract would check, so only the side rule can refuse it.
+            const message = [...hex.decode(coin.txid).reverse(), coin.vout, 0, 0, 0];
+            const tag = new TextEncoder().encode("os/refresh/v1");
+            const program = contract.pkScript.slice(2);
+            const digest = sha256(Uint8Array.from([...tag, 1, ...program, ...message, 2]));
+            const args = [2n, sign(digest, ALICE)];
+            const spend = new OnchainSpend(
+                client,
+                [{ contract, fn: "refresh", args, coin }],
+                [{ script: contract.pkScript, amount: coin.value }],
+                [statePacket(state)],
+            );
+            await failsOn(paid(spend), "refresh", BEFORE_EXPIRY, "OP_VERIFY");
+        });
     });
 });

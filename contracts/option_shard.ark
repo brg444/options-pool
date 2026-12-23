@@ -147,11 +147,13 @@ contract OptionShard(
   }
 
   // Splits one shard into two identically owned shards, each >= MIN_MINT.
-  function split(int side, int splitSats, signature ownerSig) {
+  // Both Long and Short must sign (with a deadline) because changing shard size changes
+  // per-shard dust thresholds and L1 settlement fee/anchor costs.
+  function split(int splitSats, int deadline, signature longSig, signature shortSig) {
     require(this.activeInputIndex == 0, "shard is input 0");
     lockedInputs(1);
     require(!checkTime(expiry), "series expired");
-    require(side == 0 || side == 1, "side");
+    require(deadline > 0 && !checkTime(deadline), "split expired");
 
     int locked = tx.input.current.value;
     require(locked <= SeriesPayoffs.Q_MAX, "shard cap");
@@ -161,27 +163,28 @@ contract OptionShard(
 
     bytes state = ShardCommon.readState(0);
     let shardSpk = tx.inputs[0].script;
-    pubkey ownerPk = ShardCommon.ownerPk(state, side);
 
     bytes32 msg = sha256(
-      bytes("os/split/v1")
+      bytes("os/split/v2")
         + ShardCommon.scriptBytes(shardSpk)
         + ShardCommon.outpointBytes(0)
-        + int2bytes(side, 1)
         + int2bytes(splitSats, 8)
+        + int2bytes(deadline, 8)
     );
-    require(checkSigFromStack(ownerSig, ownerPk, msg), "owner sig");
+    require(checkSigFromStack(longSig, ShardCommon.longPk(state), msg), "long sig");
+    require(checkSigFromStack(shortSig, ShardCommon.shortPk(state), msg), "short sig");
 
     require(tx.outputs[0].script == shardSpk && tx.outputs[0].value == splitSats, "split 0");
     require(tx.outputs[1].script == shardSpk && tx.outputs[1].value == locked - splitSats, "split 1");
     ShardCommon.writeState(state);
   }
 
-  // Consolidates two shards with identical owners into one shard, signed by either owner.
-  function merge(int side, signature ownerSig) {
+  // Consolidates two shards with identical owners into one shard, signed by both owners.
+  function merge(int deadline, signature longSig, signature shortSig) {
     require(this.activeInputIndex == 0 || this.activeInputIndex == 1, "merge inputs");
     lockedInputs(2);
     require(!checkTime(expiry), "series expired");
+    require(deadline > 0 && !checkTime(deadline), "merge expired");
     let shardSpk = tx.inputs[0].script;
     require(tx.inputs[1].script == shardSpk, "same series");
     require(tx.inputs[0].arkadeScriptHash == tx.inputs[1].arkadeScriptHash, "both merge");
@@ -189,17 +192,16 @@ contract OptionShard(
     bytes state0 = ShardCommon.readState(0);
     bytes state1 = ShardCommon.readState(1);
     require(state0 == state1, "same owners");
-    require(side == 0 || side == 1, "side");
-    pubkey ownerPk = ShardCommon.ownerPk(state0, side);
 
     bytes32 msg = sha256(
-      bytes("os/merge/v1")
+      bytes("os/merge/v2")
         + ShardCommon.scriptBytes(shardSpk)
         + ShardCommon.outpointBytes(0)
         + ShardCommon.outpointBytes(1)
-        + int2bytes(side, 1)
+        + int2bytes(deadline, 8)
     );
-    require(checkSigFromStack(ownerSig, ownerPk, msg), "owner sig");
+    require(checkSigFromStack(longSig, ShardCommon.longPk(state0), msg), "long sig");
+    require(checkSigFromStack(shortSig, ShardCommon.shortPk(state0), msg), "short sig");
 
     int q0 = tx.inputs[0].value;
     int q1 = tx.inputs[1].value;

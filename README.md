@@ -14,7 +14,7 @@ requirements, and security invariants.
 | --- | --- | --- |
 | **Settlement rail** | Bitcoin L1 UTXOs (`SubmitOnchainTx`) | Offchain Arkade VTXOs (`SubmitTx` + `RegisterIntent`) |
 | **Confirmations** | 2-block BIP-68 wait on deposits, `merge`, `netBurn`, `settle`, and deposit-funded moves | 0 confirmations (instant offchain finality) |
-| **Minimum shard size** | `100,000` sats (`MIN_MINT_SATS`) | `1,000` sats (`MIN_VTXO_MINT_SATS`) |
+| **Minimum shard size** | `100,000` sats (`MIN_MINT_SATS`) | `10,000` sats (`MIN_VTXO_MINT_SATS`) |
 | **Outside funding (`fillSale`)** | Requires a `FundingCoin` deposit | Ordinary wallet VTXOs (`.fund(vtxos)`) |
 | **Settlement fees & anchor** | TRUC v3 + 240-sat P2A anchor; self-paid fee capped at `maxSettleFeeSats <= 5,000` (5% max) or sponsored | Zero L1 fees, no P2A anchor; 100% of collateral paid to owners |
 | **Batch renewals** | None (lives on L1; optional `refresh()` resets CSV clock) | Signed `reboard()` renews into fresh Arkade batches preserving packet `32` |
@@ -31,9 +31,21 @@ requirements, and security invariants.
   refused by the contract so a losing side cannot loop moves to stall settlement or reset the
   guardians' clock; only agreed `burn`, `settle`, `settleFallback`, VTXO `reboard` deletion, and
   guardian `emergencySweep` remain open.
-- **Deadlines limit signing, not confirmation.** Deadlines on `fillSale`, `burn`, and `netBurn`
-  are checked by the emulator when `arkd` signs (`OP_CHECKTIME`), not by Bitcoin `nLockTime`. On
-  L1, a transaction signed before its deadline can still confirm on Bitcoin afterward.
+- **Dual-signed `split` & `merge` (both contracts).** Because each shard settles independently with
+  a minimum payout threshold (`350` sats on L1; `331` sats / `> 330` offchain) and per-shard L1
+  fees/anchors, changing shard size can change each holder's settlement payout. Both `split()` and
+  `merge()` therefore require signatures from **both** Long and Short over a single digest with a
+  `deadline`. Unilateral `transfer`, `fillSale`, and cross-counterparty `netBurn` remain
+  single-owner / offline-counterparty operations (mint standardized lot sizes upfront for fungible
+  partial liquidity).
+- **Economic viability at mint.** Both SDKs refuse to mint or split any shard whose
+  `maxLongPayoff(terms, sats)` cannot clear the settlement cutoff (`< 350` sats L1, `<= 330` sats
+  VTXO), preventing unpayable tight spreads. Use `settlePayouts()` (L1) and `settleVtxoPayouts()`
+  (offchain) for exact settlement previews.
+- **Deadlines limit signing, not confirmation.** Deadlines on `fillSale`, `split`, `merge`, `burn`,
+  and `netBurn` are checked by the emulator when `arkd` signs (`OP_CHECKTIME`), not by Bitcoin
+  `nLockTime`. On L1, a transaction signed before its deadline can still confirm on Bitcoin
+  afterward.
 - **L1 deposits (`FundingCoin`) and 2-confirmation wait.** Because `arkd` signs an outpoint once
   and never signs a conflicting spend, L1 `OptionShard` spends accept only shards and `FundingCoin`
   deposits as outside money. Deposits wait 2 confirmations (BIP-68) before spending, as do both
@@ -65,8 +77,8 @@ Every series `(kind, strikeCents, limitCents, expiry, oraclePks, backupPks, maxS
   128-byte Extension packet `32`.
 - **Transfer / Atomic Sell:** Either owner calls `transfer()` or signs an offchain `sellDigest`
   filled via `fillSale()` without the counterparty online.
-- **Split / Merge:** Either owner splits a shard into two `>= 100,000`-sat shards (`split()`) or
-  merges two identically owned shards (`merge()`).
+- **Split / Merge:** Both owners co-sign one digest (with a `deadline`) to split a shard into two
+  `>= 100,000`-sat viable shards (`split()`) or merge two identically owned shards (`merge()`).
 - **Direct `burn` & Cross-Counterparty `netBurn`:**
   - `burn`: Both owners sign one joint digest (`burnDigest`, including a `deadline`) to close a
     shard without an oracle.
@@ -93,21 +105,22 @@ Every series `(kind, strikeCents, limitCents, expiry, oraclePks, backupPks, maxS
 owner state on native offchain Arkade VTXOs:
 
 - **Minting:** Build an offchain mint transaction (`arkTx` + `checkpoints`) from ordinary wallet
-  VTXOs with `shard.buildMintTx(coins, Q, state, changeScript)` for any `Q >= 1,000` sats
+  VTXOs with `shard.buildMintTx(coins, Q, state, changeScript)` for any viable `Q >= 10,000` sats
   (`MIN_VTXO_MINT_SATS`).
 - **Moves (`transfer`, `fillSale`, `split`, `merge`, `burn`, `netBurn`):** Return an upstream
-  `ArkadeTransactionBuilder` (`build()` / `send()`). `fillSale()` chains `.fund(buyerVtxos).change(...)`
-  using ordinary `DefaultVtxo` coins (no `FundingCoin` needed). All digests bind to the
-  deterministic checkpoint outpoint (`checkpointTx.id:0`) seen by `OP_INSPECTINPUTOUTPOINT` inside
-  `arkd`'s offchain emulator.
+  `ArkadeTransactionBuilder` (`build()` / `send()`). `transfer`, `fillSale`, and `netBurn` work
+  without offline counterparties; `split`, `merge`, and `burn` require both owners' signatures and
+  a `deadline`. `fillSale()` chains `.fund(buyerVtxos).change(...)` using ordinary `DefaultVtxo`
+  coins (no `FundingCoin` needed). All digests bind to the deterministic checkpoint outpoint
+  (`checkpointTx.id:0`) seen by `OP_INSPECTINPUTOUTPOINT` inside `arkd`'s offchain emulator.
 - **Batch Renewal (`reboard`):** `await shard.reboard(coin, state, partyIdx, sign)` builds a
   signed BIP-322 intent proof (`0 = Long`, `1 = Short`, `2 = backupPkA`, `3 = backupPkB`),
   registers it via `RegisterIntent`, and joins the Arkade batch so `arkd` carries packet `32`
   verbatim onto the fresh batch leaf VTXO.
 - **Settlement (`settle` & `settleFallback`):** Permissionless after `expiry + 60` (DIA + 2-of-3
   oracles) or `expiry + 86400` (3-of-3 fallback), paying 100% of locked collateral to
-  `longProgram` / `shortProgram` with zero fee deduction (payouts `<= 350` sats sweep to the other
-  side).
+  `longProgram` / `shortProgram` with zero fee deduction (payouts `<= 330` sats — `SeriesPayoffs.DUST`
+  — sweep to the other side; preview exact outputs with `settleVtxoPayouts()`).
 
 ## Layout
 
@@ -117,7 +130,7 @@ owner state on native offchain Arkade VTXOs:
 | `funding_coin.ark` | `funding.ts` | `FundingCoin` (`create`, `depositOutputs`, `input`, `withdraw`), `FundingInput`, `OWNER_PACKET_TYPE` |
 | `option_shard_vtxo.ark` | `vtxo-shard.ts` | `OptionShardVtxo` (`create`, `mintOutputs`, `buildMintTx`, `transfer`, `fillSale`, `split`, `merge`, `burn`, `netBurn`, `settle`, `settleFallback`, `buildReboardProof`, `reboard`, digests), `MIN_VTXO_MINT_SATS`, `VtxoShardTerms`, `ReboardParty` |
 | `lib/shard_common.ark` | `state.ts`, `bytes.ts` | `encodeShardState`, `decodeShardState`, `p2trScript`, `scriptProgram`, `SHARD_STATE_SIZE`, `ShardState`, `Side` |
-| `lib/series_payoffs.ark` | `payoff.ts` | `SeriesKind`, `longPayoff`, `shortPayoff`, `settlePayouts`, `MIN_MINT_SATS`, `MAX_SETTLE_FEE_SATS`, `MIN_PAYOUT_SATS`, `DUST_SATS` |
+| `lib/series_payoffs.ark` | `payoff.ts` | `SeriesKind`, `longPayoff`, `shortPayoff`, `maxLongPayoff`, `settlePayouts`, `settleVtxoPayouts`, `MIN_MINT_SATS`, `MIN_VTXO_MINT_SATS`, `MAX_SETTLE_FEE_SATS`, `MIN_PAYOUT_SATS`, `MIN_VTXO_PAYOUT_SATS`, `DUST_SATS` |
 | `lib/dia_csfs.ark` | `fixing.ts` | `centsOf`, `fixingDigest`, `fallbackFixingDigest`, `FALLBACK_DELAY_SECONDS`, `DiaPrint`, `QuorumSignature` |
 | *(L1 PSBT composer & SDK boundary)* | `onchain.ts`, `sdk-internals.ts` | `OnchainSpend`, `encodeShardMintOutputs`, `ANCHOR_SATS`, `ANCHOR_SCRIPT`, `STATE_PACKET_TYPE`, `ShardCoin`, `TxOutput` |
 | *(BIP-68 timelocks)* | `timelock.ts` | `CONFIRMATIONS` |

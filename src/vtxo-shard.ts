@@ -18,7 +18,16 @@ import artifact from "./artifacts/OptionShardVtxo.json";
 import { outpointBytes, sameBytes } from "./bytes";
 import { centsOf, type DiaPrint, type QuorumSignature } from "./fixing";
 import { arkadeSighash, statePacket, type TxOutput } from "./onchain";
-import { assertValid, DUST_SATS, isValidXOnlyPubkey, longPayoff, MAX_SATS } from "./payoff";
+import {
+    assertValid,
+    DUST_SATS,
+    isValidXOnlyPubkey,
+    MAX_SATS,
+    MIN_VTXO_MINT_SATS,
+    MIN_VTXO_PAYOUT_SATS,
+    maxLongPayoff,
+    settleVtxoPayouts,
+} from "./payoff";
 import { requireReboardContext, requireServerCheckpoint } from "./sdk-internals";
 import {
     assertBaseShardTerms,
@@ -34,8 +43,7 @@ import {
 } from "./state";
 import { csvSequence } from "./timelock";
 
-/** Smallest offchain VTXO shard size (1,000 sats; zero L1 miner fees). */
-export const MIN_VTXO_MINT_SATS = 1_000n;
+export { MIN_VTXO_MINT_SATS };
 
 /** Party index authorizing an offchain `reboard()` batch renewal. */
 export type ReboardParty = 0 | 1 | 2 | 3;
@@ -81,8 +89,8 @@ export class OptionShardVtxo {
             {
                 transfer: "os-vtxo/transfer/v1",
                 sell: "os-vtxo/sell/v1",
-                split: "os-vtxo/split/v1",
-                merge: "os-vtxo/merge/v1",
+                split: "os-vtxo/split/v2",
+                merge: "os-vtxo/merge/v2",
                 burn: "os-vtxo/burn/v1",
                 netBurn: "os-vtxo/netburn/v1",
             },
@@ -102,8 +110,11 @@ export class OptionShardVtxo {
     /** Outputs (shard VTXO + `OP_RETURN` state packet 32) to mint a new offchain shard VTXO. */
     mintOutputs(collateralSats: bigint, state: ShardState): TxOutput[] {
         const shardProg = scriptProgram(this.contract.pkScript);
+        const validSize = collateralSats >= MIN_VTXO_MINT_SATS && collateralSats <= MAX_SATS;
         assertValid("vtxo shard mint", {
-            collateralSats: collateralSats >= MIN_VTXO_MINT_SATS && collateralSats <= MAX_SATS,
+            collateralSats: validSize,
+            viablePayoff:
+                validSize && maxLongPayoff(this.terms, collateralSats) >= MIN_VTXO_PAYOUT_SATS,
             longPk: isValidXOnlyPubkey(state.longPk),
             longProgram:
                 isValidXOnlyPubkey(state.longProgram) && !sameBytes(state.longProgram, shardProg),
@@ -157,12 +168,12 @@ export class OptionShardVtxo {
         return this.digests.sell(coin, side, minSats, sellerScript, deadline);
     }
 
-    splitDigest(coin: VtxoCoinRef, side: Side, splitSats: bigint): Uint8Array {
-        return this.digests.split(coin, side, splitSats);
+    splitDigest(coin: VtxoCoinRef, splitSats: bigint, deadline: bigint): Uint8Array {
+        return this.digests.split(coin, splitSats, deadline);
     }
 
-    mergeDigest(coin0: VtxoCoinRef, coin1: VtxoCoinRef, side: Side): Uint8Array {
-        return this.digests.merge(coin0, coin1, side);
+    mergeDigest(coin0: VtxoCoinRef, coin1: VtxoCoinRef, deadline: bigint): Uint8Array {
+        return this.digests.merge(coin0, coin1, deadline);
     }
 
     burnDigest(
@@ -251,11 +262,15 @@ export class OptionShardVtxo {
         const pay = opts.paySats ?? opts.minSats;
         const shardProg = scriptProgram(this.contract.pkScript);
         const sellerProg = scriptProgram(opts.sellerScript);
+        const coinValue = BigInt(coin.value);
         assertValid("vtxo fillSale", {
             buyerPk: isValidXOnlyPubkey(opts.buyerPk),
             buyerProgram:
                 isValidXOnlyPubkey(opts.buyerProgram) && !sameBytes(opts.buyerProgram, shardProg),
             sellerScript: isValidXOnlyPubkey(sellerProg) && !sameBytes(sellerProg, shardProg),
+            viablePayoff:
+                coinValue >= MIN_VTXO_MINT_SATS &&
+                maxLongPayoff(this.terms, coinValue) >= MIN_VTXO_PAYOUT_SATS,
             minSats: opts.minSats >= DUST_SATS,
             paySats: pay >= opts.minSats,
             deadline: opts.deadline > 0n,
@@ -279,19 +294,30 @@ export class OptionShardVtxo {
             .withPacket(statePacket(encodeShardState(nextState)));
     }
 
-    /** Split one offchain shard VTXO into two shards with identical owners. */
+    /** Split one offchain shard VTXO into two shards with identical owners (signed by both owners). */
     split(
         coin: arkade.Utxo,
         state: ShardState,
-        opts: { side: Side; splitSats: bigint; ownerSig: Uint8Array },
+        opts: {
+            splitSats: bigint;
+            deadline: bigint;
+            longSig: Uint8Array;
+            shortSig: Uint8Array;
+        },
     ): Builder {
         const remainder = BigInt(coin.value) - opts.splitSats;
+        const validSizes = opts.splitSats >= MIN_VTXO_MINT_SATS && remainder >= MIN_VTXO_MINT_SATS;
         assertValid("vtxo split", {
-            splitSats: opts.splitSats >= MIN_VTXO_MINT_SATS && remainder >= MIN_VTXO_MINT_SATS,
+            splitSats: validSizes,
+            viablePayoff:
+                validSizes &&
+                maxLongPayoff(this.terms, opts.splitSats) >= MIN_VTXO_PAYOUT_SATS &&
+                maxLongPayoff(this.terms, remainder) >= MIN_VTXO_PAYOUT_SATS,
+            deadline: opts.deadline > 0n,
         });
         return this.contract.functions
             .split({
-                arkadeScript: [BigInt(opts.side === "long" ? 0 : 1), opts.splitSats, opts.ownerSig],
+                arkadeScript: [opts.splitSats, opts.deadline, opts.longSig, opts.shortSig],
             })
             .from(coin)
             .to(this.contract.pkScript, opts.splitSats)
@@ -299,18 +325,24 @@ export class OptionShardVtxo {
             .withPacket(statePacket(encodeShardState(state)));
     }
 
-    /** Merge two identically owned offchain shards into one shard of `Q0 + Q1`. */
+    /** Merge two identically owned offchain shards into one shard of `Q0 + Q1` (signed by both owners). */
     merge(
         coin0: arkade.Utxo,
         coin1: arkade.Utxo,
         state: ShardState,
-        side: Side,
-        ownerSig: Uint8Array,
+        opts: { deadline: bigint; longSig: Uint8Array; shortSig: Uint8Array },
     ): Builder {
         const total = BigInt(coin0.value) + BigInt(coin1.value);
-        assertValid("vtxo merge", { total: total <= MAX_SATS });
+        assertValid("vtxo merge", {
+            coin0: BigInt(coin0.value) >= MIN_VTXO_MINT_SATS,
+            coin1: BigInt(coin1.value) >= MIN_VTXO_MINT_SATS,
+            total: total <= MAX_SATS,
+            viablePayoff:
+                total <= MAX_SATS && maxLongPayoff(this.terms, total) >= MIN_VTXO_PAYOUT_SATS,
+            deadline: opts.deadline > 0n,
+        });
         const unlocker = this.contract.unlock.merge({
-            arkadeScript: [BigInt(side === "long" ? 0 : 1), ownerSig],
+            arkadeScript: [opts.deadline, opts.longSig, opts.shortSig],
         });
         return this.client
             .transaction()
@@ -644,16 +676,12 @@ export class OptionShardVtxo {
         state: ShardState,
         settlementCents: bigint,
     ): Builder {
-        const longOwed = longPayoff(this.terms, settlementCents, locked);
-        const shortOwed = locked - longOwed;
+        const { longSats, shortSats } = settleVtxoPayouts(this.terms, settlementCents, locked);
         const longScript = p2trScript(state.longProgram);
         const shortScript = p2trScript(state.shortProgram);
-        if (longOwed > DUST_SATS && shortOwed > DUST_SATS) {
-            return builder.to(longScript, longOwed).to(shortScript, shortOwed);
-        }
-        return longOwed <= DUST_SATS
-            ? builder.to(shortScript, locked)
-            : builder.to(longScript, locked);
+        if (longSats > 0n) builder.to(longScript, longSats);
+        if (shortSats > 0n) builder.to(shortScript, shortSats);
+        return builder;
     }
 
     /**

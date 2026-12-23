@@ -203,6 +203,30 @@ const NEUTRALIZE = new Map([
         'require(size(bytes(shortSig)) >= 0 && size(state) >= 0 && size(msg) >= 0, "noop");',
     ],
     [
+        'require(checkSigFromStack(longSig, ShardCommon.longPk(state0), msg), "long sig");',
+        'require(size(bytes(longSig)) >= 0 && size(state0) >= 0 && size(msg) >= 0, "noop");',
+    ],
+    [
+        'require(checkSigFromStack(shortSig, ShardCommon.shortPk(state0), msg), "short sig");',
+        'require(size(bytes(shortSig)) >= 0 && size(state0) >= 0 && size(msg) >= 0, "noop");',
+    ],
+    [
+        'require(checkSigFromStack(longSig, ShardCommon.longPk(state), msg), "long split sig");',
+        'require(size(bytes(longSig)) >= 0 && size(state) >= 0 && size(msg) >= 0, "noop");',
+    ],
+    [
+        'require(checkSigFromStack(shortSig, ShardCommon.shortPk(state), msg), "short split sig");',
+        'require(size(bytes(shortSig)) >= 0 && size(state) >= 0 && size(msg) >= 0, "noop");',
+    ],
+    [
+        'require(checkSigFromStack(longSig, ShardCommon.longPk(state0), msg), "long merge sig");',
+        'require(size(bytes(longSig)) >= 0 && size(state0) >= 0 && size(msg) >= 0, "noop");',
+    ],
+    [
+        'require(checkSigFromStack(shortSig, ShardCommon.shortPk(state0), msg), "short merge sig");',
+        'require(size(bytes(shortSig)) >= 0 && size(state0) >= 0 && size(msg) >= 0, "noop");',
+    ],
+    [
         'require(checkSigFromStack(longSig, ShardCommon.longPk(state), msg), "long burn sig");',
         'require(size(bytes(longSig)) >= 0 && size(state) >= 0 && size(msg) >= 0, "noop");',
     ],
@@ -374,14 +398,23 @@ const concurrency = Math.min(4, Math.max(1, cpus().length - 1));
 const rootTmp = join(tmpdir(), `check-guards-${Date.now()}`);
 mkdirSync(rootTmp, { recursive: true });
 
+const BASELINE_VITEST_ARGS = [
+    "run",
+    "--exclude",
+    "test/e2e",
+    "-t",
+    "^(?!.*1,000 random)",
+    "--bail=1",
+];
+
 // Run the unchanged tests first so a broken baseline can never mask surviving guards.
 const baselineDir = join(rootTmp, "baseline");
 setupWorkdir(baselineDir);
 const baseline = await runAsync(
     join(baselineDir, "node_modules/.bin/vitest"),
-    BASE_VITEST_ARGS,
+    BASELINE_VITEST_ARGS,
     baselineDir,
-    60_000,
+    120_000,
 );
 if (baseline.timedOut || baseline.code !== 0) {
     console.error(

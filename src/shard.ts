@@ -18,6 +18,8 @@ import {
     MAX_SATS,
     MAX_SETTLE_FEE_SATS,
     MIN_MINT_SATS,
+    MIN_PAYOUT_SATS,
+    maxLongPayoff,
     settlePayouts,
 } from "./payoff";
 import {
@@ -96,8 +98,8 @@ export class OptionShard {
             {
                 transfer: "os/transfer/v1",
                 sell: "os/sell/v1",
-                split: "os/split/v1",
-                merge: "os/merge/v1",
+                split: "os/split/v2",
+                merge: "os/merge/v2",
                 burn: "os/burn/v2",
                 netBurn: "os/netburn/v2",
                 refresh: "os/refresh/v1",
@@ -125,6 +127,7 @@ export class OptionShard {
     /** Outputs (`shard` + `OP_RETURN` state packet) to mint a new shard from any L1 wallet tx. */
     mintOutputs(collateralSats: bigint, state: ShardState): TxOutput[] {
         const shardProg = scriptProgram(this.contract.pkScript);
+        const validSize = collateralSats >= this.minShardSats && collateralSats <= MAX_SATS;
         assertValid("mint", {
             longPk: isValidXOnlyPubkey(state.longPk),
             longProgram:
@@ -132,7 +135,8 @@ export class OptionShard {
             shortPk: isValidXOnlyPubkey(state.shortPk),
             shortProgram:
                 isValidXOnlyPubkey(state.shortProgram) && !sameBytes(state.shortProgram, shardProg),
-            collateralSats: collateralSats >= this.minShardSats && collateralSats <= MAX_SATS,
+            collateralSats: validSize,
+            viablePayoff: validSize && maxLongPayoff(this.terms, collateralSats) >= MIN_PAYOUT_SATS,
         });
         this.assertPayable("mint", state.longProgram, state.shortProgram);
         return encodeShardMintOutputs(
@@ -161,16 +165,20 @@ export class OptionShard {
         return this.digests.sell(coin, side, minSats, sellerScript, deadline);
     }
 
-    splitDigest(coin: Pick<ShardCoin, "txid" | "vout">, side: Side, splitSats: bigint): Uint8Array {
-        return this.digests.split(coin, side, splitSats);
+    splitDigest(
+        coin: Pick<ShardCoin, "txid" | "vout">,
+        splitSats: bigint,
+        deadline: bigint,
+    ): Uint8Array {
+        return this.digests.split(coin, splitSats, deadline);
     }
 
     mergeDigest(
         coin0: Pick<ShardCoin, "txid" | "vout">,
         coin1: Pick<ShardCoin, "txid" | "vout">,
-        side: Side,
+        deadline: bigint,
     ): Uint8Array {
-        return this.digests.merge(coin0, coin1, side);
+        return this.digests.merge(coin0, coin1, deadline);
     }
 
     burnDigest(
@@ -270,6 +278,9 @@ export class OptionShard {
             buyerPk: isValidXOnlyPubkey(params.buyerPk),
             buyerProgram: isValidXOnlyPubkey(params.buyerProgram),
             sellerScript: isValidXOnlyPubkey(sellerProg),
+            viablePayoff:
+                coin.value >= MIN_MINT_SATS &&
+                maxLongPayoff(this.terms, coin.value) >= MIN_PAYOUT_SATS,
             minSats: params.minSats >= DUST_SATS,
             paidSats: paid >= params.minSats,
             deadline: params.deadline > 0n,
@@ -301,22 +312,36 @@ export class OptionShard {
         );
     }
 
-    /** Split one shard into `splitSats` and `coin.value - splitSats` (both >= `minShardSats`). */
+    /**
+     * Split one shard into `splitSats` and `coin.value - splitSats` (both >= `minShardSats`
+     * and economically viable), signed by both `longPk` and `shortPk`.
+     */
     split(
         coin: ShardCoin,
         state: ShardState,
-        params: { side: Side; splitSats: bigint; ownerSig: Uint8Array },
+        params: {
+            splitSats: bigint;
+            deadline: bigint;
+            longSig: Uint8Array;
+            shortSig: Uint8Array;
+        },
     ): OnchainSpend {
         const rem = coin.value - params.splitSats;
+        const validSizes = params.splitSats >= this.minShardSats && rem >= this.minShardSats;
         assertValid("split", {
-            splitSats: params.splitSats >= this.minShardSats && rem >= this.minShardSats,
+            splitSats: validSizes,
+            viablePayoff:
+                validSizes &&
+                maxLongPayoff(this.terms, params.splitSats) >= MIN_PAYOUT_SATS &&
+                maxLongPayoff(this.terms, rem) >= MIN_PAYOUT_SATS,
+            deadline: params.deadline > 0n,
         });
         return this.spend(
             [
                 {
                     contract: this.contract,
                     fn: "split",
-                    args: [params.side === "long" ? 0n : 1n, params.splitSats, params.ownerSig],
+                    args: [params.splitSats, params.deadline, params.longSig, params.shortSig],
                     coin,
                 },
             ],
@@ -328,20 +353,21 @@ export class OptionShard {
         );
     }
 
-    /** Merge, with either owner's signature, two shards with identical owners into one shard. */
+    /** Merge, with both owners' signatures, two shards with identical owners into one shard. */
     merge(
         coin0: ShardCoin,
         coin1: ShardCoin,
         state: ShardState,
-        side: Side,
-        ownerSig: Uint8Array,
+        params: { deadline: bigint; longSig: Uint8Array; shortSig: Uint8Array },
     ): OnchainSpend {
-        const args = [side === "long" ? 0n : 1n, ownerSig];
+        const args = [params.deadline, params.longSig, params.shortSig];
         const total = coin0.value + coin1.value;
         assertValid("merge", {
             coin0: coin0.value >= MIN_MINT_SATS,
             coin1: coin1.value >= MIN_MINT_SATS,
             total: total <= MAX_SATS,
+            viablePayoff: total <= MAX_SATS && maxLongPayoff(this.terms, total) >= MIN_PAYOUT_SATS,
+            deadline: params.deadline > 0n,
         });
         return this.spend(
             [

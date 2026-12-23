@@ -277,9 +277,14 @@ describe("OptionShard.split & merge", () => {
         const coin = mintShardCoin(shard.contract.pkScript, 250_000n, state);
         const fee1 = deposit(2_000n);
 
-        const splitSig = schnorr.sign(shard.splitDigest(coin, "long", 100_000n), ALICE.secret);
+        const splitD = shard.splitDigest(coin, 100_000n, DEADLINE);
         const splitTx = shard
-            .split(coin, state, { side: "long", splitSats: 100_000n, ownerSig: splitSig })
+            .split(coin, state, {
+                splitSats: 100_000n,
+                deadline: DEADLINE,
+                longSig: schnorr.sign(splitD, ALICE.secret),
+                shortSig: schnorr.sign(splitD, BOB.secret),
+            })
             .fund(fee1)
             .change(p2trScript(ALICE.publicKey))
             .fee(500n)
@@ -293,14 +298,13 @@ describe("OptionShard.split & merge", () => {
         const child0 = { txid: splitTx.id, vout: 0, value: 100_000n };
         const child1 = { txid: splitTx.id, vout: 1, value: 150_000n };
         const fee2 = deposit(2_000n);
+        const mergeD = shard.mergeDigest(child0, child1, DEADLINE);
         const mergeSpend = shard
-            .merge(
-                child0,
-                child1,
-                state,
-                "long",
-                schnorr.sign(shard.mergeDigest(child0, child1, "long"), ALICE.secret),
-            )
+            .merge(child0, child1, state, {
+                deadline: DEADLINE,
+                longSig: schnorr.sign(mergeD, ALICE.secret),
+                shortSig: schnorr.sign(mergeD, BOB.secret),
+            })
             .fund(fee2)
             .change(p2trScript(ALICE.publicKey))
             .fee(500n);
@@ -314,14 +318,13 @@ describe("OptionShard.split & merge", () => {
         const coin0 = mintShardCoin(shard.contract.pkScript, 100_000n, stateOf(ALICE, BOB));
         const coin1 = mintShardCoin(shard.contract.pkScript, 100_000n, stateOf(CHARLIE, BOB));
         const fee = deposit(2_000n);
+        const mergeD = shard.mergeDigest(coin0, coin1, DEADLINE);
         const spend = shard
-            .merge(
-                coin0,
-                coin1,
-                stateOf(ALICE, BOB),
-                "short",
-                schnorr.sign(shard.mergeDigest(coin0, coin1, "short"), BOB.secret),
-            )
+            .merge(coin0, coin1, stateOf(ALICE, BOB), {
+                deadline: DEADLINE,
+                longSig: schnorr.sign(mergeD, ALICE.secret),
+                shortSig: schnorr.sign(mergeD, BOB.secret),
+            })
             .fund(fee)
             .change(STRANGER)
             .fee(500n);
