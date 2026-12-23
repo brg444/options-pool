@@ -13,13 +13,17 @@ import {
 } from "./onchain";
 import {
     assertValid,
+    compareShardRegrouping,
     DUST_SATS,
+    defaultSettleFeeSats,
     isValidXOnlyPubkey,
+    type L1SettlementFunding,
     MAX_SATS,
     MAX_SETTLE_FEE_SATS,
     MIN_MINT_SATS,
     MIN_PAYOUT_SATS,
     maxLongPayoff,
+    type RegroupingComparison,
     settlePayouts,
 } from "./payoff";
 import {
@@ -560,8 +564,26 @@ export class OptionShard {
         );
     }
 
+    /**
+     * Preview exact settlement payouts, miner fees, and P2A anchor deductions before and after a
+     * proposed `split` or `merge` on this series. Defaults to `{ mode: "max-fee" }`, matching
+     * `settle()` and `settleFallback()`.
+     */
+    compareRegrouping(
+        settlementCents: bigint,
+        beforeShards: readonly bigint[],
+        afterShards: readonly bigint[],
+        funding?: L1SettlementFunding,
+    ): RegroupingComparison {
+        return compareShardRegrouping(this.terms, settlementCents, beforeShards, afterShards, {
+            rail: "l1",
+            maxSettleFeeSats: this.terms.maxSettleFeeSats,
+            funding,
+        });
+    }
+
     private defaultSettleFee(): bigint {
-        return this.terms.maxSettleFeeSats >= ANCHOR_SATS ? this.terms.maxSettleFeeSats : 0n;
+        return defaultSettleFeeSats(this.terms.maxSettleFeeSats);
     }
 
     private settlementSpend(

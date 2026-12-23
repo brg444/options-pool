@@ -20,12 +20,14 @@ import { centsOf, type DiaPrint, type QuorumSignature } from "./fixing";
 import { arkadeSighash, statePacket, type TxOutput } from "./onchain";
 import {
     assertValid,
+    compareShardRegrouping,
     DUST_SATS,
     isValidXOnlyPubkey,
     MAX_SATS,
     MIN_VTXO_MINT_SATS,
     MIN_VTXO_PAYOUT_SATS,
     maxLongPayoff,
+    type RegroupingComparison,
     settleVtxoPayouts,
 } from "./payoff";
 import { requireReboardContext, requireServerCheckpoint } from "./sdk-internals";
@@ -432,6 +434,17 @@ export class OptionShardVtxo {
         if (opts.longOutSats > 0n) builder.to(opts.longScript, opts.longOutSats);
         if (opts.shortOutSats > 0n) builder.to(opts.shortScript, opts.shortOutSats);
         return builder.withPacket(statePacket(encodeShardState(nextState)));
+    }
+
+    /** Preview exact zero-fee offchain payouts before and after a proposed `split` or `merge`. */
+    compareRegrouping(
+        settlementCents: bigint,
+        beforeShards: readonly bigint[],
+        afterShards: readonly bigint[],
+    ): RegroupingComparison {
+        return compareShardRegrouping(this.terms, settlementCents, beforeShards, afterShards, {
+            rail: "vtxo",
+        });
     }
 
     /** Permissionless post-expiry offchain settlement with DIA print + 2-of-3 oracle quorum. */

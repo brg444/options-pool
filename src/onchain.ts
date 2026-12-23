@@ -14,15 +14,14 @@ import { base64, hex } from "@scure/base";
 import { RawWitness, SigHash } from "@scure/btc-signer";
 import { hashAll, le, varBytes } from "./bytes";
 import type { FundingInput } from "./funding";
-import { DUST_SATS } from "./payoff";
+import { ANCHOR_SATS, DUST_SATS } from "./payoff";
 import { requireOnchainCosigner } from "./sdk-internals";
 import { CONFIRMATIONS } from "./timelock";
 
+export { ANCHOR_SATS };
 export const STATE_PACKET_TYPE = 32;
 /** Pay-to-Anchor (P2A) fee-bumping output script (`OP_1 OP_PUSHBYTES_2 4e73`). */
 export const ANCHOR_SCRIPT = Uint8Array.from([0x51, 0x02, 0x4e, 0x73]);
-/** Standard non-dust value for a P2A anchor output. */
-export const ANCHOR_SATS = 240n;
 
 /** Input sequence without a relative timelock. */
 const NO_WAIT = 0xfffffffe;

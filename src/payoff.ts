@@ -1,4 +1,6 @@
 export const DUST_SATS = 330n;
+/** Standard non-dust value for a Pay-to-Anchor (P2A) fee-bumping output. */
+export const ANCHOR_SATS = 240n;
 /** Smallest owed amount L1 `OptionShard.settle` pays out (above dust after max fee share). */
 export const MIN_PAYOUT_SATS = 350n;
 /** Smallest owed amount offchain `OptionShardVtxo.settle` pays out (`> DUST_SATS`). */
@@ -9,6 +11,17 @@ export const MIN_VTXO_MINT_SATS = 10_000n;
 export const MAX_SETTLE_FEE_SATS = 5_000n;
 export const MAX_SATS = 1_000_000_000n;
 export const MAX_PRICE_CENTS = 1_000_000_000n;
+
+/**
+ * Default per-shard L1 settlement deduction used by `OptionShard.settle()` and
+ * `OptionShard.settleFallback()`: `maxSettleFeeSats` when it can fund a P2A anchor, else `0n`.
+ */
+export function defaultSettleFeeSats(maxSettleFeeSats: bigint): bigint {
+    assertValid("settlement fee cap", {
+        maxSettleFeeSats: maxSettleFeeSats >= 0n && maxSettleFeeSats <= MAX_SETTLE_FEE_SATS,
+    });
+    return maxSettleFeeSats >= ANCHOR_SATS ? maxSettleFeeSats : 0n;
+}
 
 export const SeriesKind = {
     Call: 0,
@@ -96,8 +109,12 @@ export interface VtxoSettlementSplit {
 
 /**
  * Maximum gross sats the Long side can ever earn at any valid price in `[1, MAX_PRICE_CENTS]`.
- * Used to reject unpayable shards (e.g. tight capped calls / put spreads whose max payout never
- * clears the minimum payout threshold).
+ *
+ * - Call (uncapped): monotonically increasing in price → max at `MAX_PRICE_CENTS`.
+ * - Capped call: peaks at `limitCents` (above `limitCents`, fixed USD spread buys fewer sats).
+ * - Put and put spread: Bitcoin-denominated payout grows as BTC/USD falls (below `limitCents`,
+ *   the fixed USD spread `strike - limit` buys more sats until reaching 100% of `qtySats`), so
+ *   the maximum over `[1, MAX_PRICE_CENTS]` is always attained at `1n`.
  */
 export function maxLongPayoff(terms: SeriesPayoffTerms, qtySats: bigint): bigint {
     assertPayoffTerms(terms);
@@ -106,9 +123,7 @@ export function maxLongPayoff(terms: SeriesPayoffTerms, qtySats: bigint): bigint
             ? terms.limitCents > 0n
                 ? terms.limitCents
                 : MAX_PRICE_CENTS
-            : terms.limitCents > 0n
-              ? terms.limitCents
-              : 1n;
+            : 1n;
     return longPayoff(terms, bestPrice, qtySats);
 }
 
@@ -185,9 +200,12 @@ export const STANDARD_LOTS_SATS = {
 
 /**
  * Exact smallest collateral `Q >= protocolMinSats` for which `maxLongPayoff(terms, Q) >=
- * minimumPayableSats`, optionally raised to satisfy a venue precision floor (`maxCutoffBps`,
- * e.g. `100` bps = cutoff is at most 1% of collateral). Throws if the series cannot pay at any
- * size `<= MAX_SATS`.
+ * minimumPayableSats`, optionally raised to satisfy venue policies:
+ * - `maxCutoffBps`: `minimumPayableSats / Q <= maxCutoffBps / 10_000` (e.g. `100n` = 1%).
+ * - `requirePayableAtLimit`: for put spreads (`limitCents > 0`), also require the payout to be
+ *   payable at the lower strike `limitCents` rather than only at deeper crash prices below it.
+ *
+ * Throws if the series cannot satisfy the requirements within `MAX_SATS`.
  */
 export function minViableCollateralSats(
     terms: SeriesPayoffTerms,
@@ -196,10 +214,12 @@ export function minViableCollateralSats(
         protocolMinSats: bigint;
         /** Optional venue precision limit: `minimumPayableSats / Q <= maxCutoffBps / 10_000`. */
         maxCutoffBps?: bigint;
+        /** Optional venue policy: require put spreads to be payable already at `limitCents`. */
+        requirePayableAtLimit?: boolean;
     },
 ): bigint {
     assertPayoffTerms(terms);
-    const { minimumPayableSats: m, protocolMinSats, maxCutoffBps } = opts;
+    const { minimumPayableSats: m, protocolMinSats, maxCutoffBps, requirePayableAtLimit } = opts;
     assertValid("viability policy", {
         minimumPayableSats: m > 0n && m <= MAX_SATS,
         protocolMinSats: protocolMinSats > 0n && protocolMinSats <= MAX_SATS,
@@ -213,12 +233,15 @@ export function minViableCollateralSats(
         const spread = bestPrice - strike;
         if (spread <= 0n) throw new Error("series has no payable upside");
         floorQ = (m * bestPrice + spread - 1n) / spread;
-    } else if (limit > 0n) {
-        const spread = strike - limit;
-        floorQ = spread >= limit ? m : (m * limit + spread - 1n) / spread;
     } else {
         if (strike <= 1n) throw new Error("series has no payable downside");
+        // For any valid put (unlimited or spread), `diff >= 1` at `st = 1`, so maxLongPayoff === Q.
         floorQ = m;
+        if (requirePayableAtLimit && limit > 0n) {
+            const spread = strike - limit;
+            const atLimitFloor = spread >= limit ? m : (m * limit + spread - 1n) / spread;
+            if (atLimitFloor > floorQ) floorQ = atLimitFloor;
+        }
     }
 
     let minQ = floorQ > protocolMinSats ? floorQ : protocolMinSats;
@@ -228,6 +251,11 @@ export function minViableCollateralSats(
     }
     if (minQ > MAX_SATS || maxLongPayoff(terms, minQ) < m) {
         throw new Error("series cannot reach minimum payable payout within MAX_SATS");
+    }
+    if (requirePayableAtLimit && kind === SeriesKind.Put && limit > 0n) {
+        if (longPayoff(terms, limit, minQ) < m) {
+            throw new Error("series cannot reach minimum payable payout at limit within MAX_SATS");
+        }
     }
     return minQ;
 }
@@ -240,6 +268,9 @@ export interface LotAllocation {
 /**
  * Decompose `totalSats` into standardized, independently transferable viable lots so holders
  * can sell partial exposure or match `netBurn` sizes without coordinating a split.
+ *
+ * Minimizes total shard count and supports arbitrary custom lot denominations (not only
+ * greedy-canonical multiple ladders).
  */
 export function planStandardLots(
     terms: SeriesPayoffTerms,
@@ -250,6 +281,8 @@ export function planStandardLots(
         lots?: readonly bigint[];
         /** Optional venue precision floor (basis points). */
         maxCutoffBps?: bigint;
+        /** Optional venue policy: require put spreads to be payable already at `limitCents`. */
+        requirePayableAtLimit?: boolean;
     },
 ): LotAllocation[] {
     const minimumPayableSats = opts.rail === "l1" ? MIN_PAYOUT_SATS : MIN_VTXO_PAYOUT_SATS;
@@ -258,14 +291,14 @@ export function planStandardLots(
         minimumPayableSats,
         protocolMinSats,
         maxCutoffBps: opts.maxCutoffBps,
+        requirePayableAtLimit: opts.requirePayableAtLimit,
     });
-    const candidates = [
-        ...(opts.lots ?? [
-            STANDARD_LOTS_SATS.large,
-            STANDARD_LOTS_SATS.standard,
-            STANDARD_LOTS_SATS.small,
-        ]),
-    ]
+    const rawLots = opts.lots ?? [
+        STANDARD_LOTS_SATS.large,
+        STANDARD_LOTS_SATS.standard,
+        STANDARD_LOTS_SATS.small,
+    ];
+    const candidates = [...new Set(rawLots)]
         .filter((lot) => lot >= minViable && lot <= MAX_SATS)
         .sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
 
@@ -274,64 +307,279 @@ export function planStandardLots(
         viableLots: candidates.length > 0,
     });
 
-    const plan: LotAllocation[] = [];
-    let rem = totalSats;
-    for (const lotSats of candidates) {
-        if (rem < lotSats) continue;
-        const count = Number(rem / lotSats);
-        rem -= lotSats * BigInt(count);
-        plan.push({ lotSats, count });
+    const counts = solveExactLots(candidates, totalSats);
+    if (!counts) {
+        throw new Error(`totalSats=${totalSats} cannot be partitioned into viable lots`);
     }
-    if (rem !== 0n) {
-        throw new Error(
-            `totalSats=${totalSats} cannot be partitioned into viable lots (${rem} sats remainder)`,
-        );
+    const plan: LotAllocation[] = [];
+    for (let i = 0; i < candidates.length; i++) {
+        const count = counts[i];
+        if (count === 0n) continue;
+        assertValid("lot plan", { countSafeInteger: count <= BigInt(Number.MAX_SAFE_INTEGER) });
+        plan.push({ lotSats: candidates[i], count: Number(count) });
     }
     return plan;
 }
 
+function gcd(a: bigint, b: bigint): bigint {
+    let x = a < 0n ? -a : a;
+    let y = b < 0n ? -b : b;
+    while (y !== 0n) {
+        const t = x % y;
+        x = y;
+        y = t;
+    }
+    return x;
+}
+
+/** Modular inverse of `a` mod `m` (requires `gcd(a, m) === 1n` and `m > 1n`). */
+function modInverse(a: bigint, m: bigint): bigint {
+    let oldR = ((a % m) + m) % m;
+    let r = m;
+    let oldS = 1n;
+    let s = 0n;
+    while (r !== 0n) {
+        const q = oldR / r;
+        [oldR, r] = [r, oldR - q * r];
+        [oldS, s] = [s, oldS - q * s];
+    }
+    return ((oldS % m) + m) % m;
+}
+
+/** Unique minimum-shard solution `[x, y]` to `x * a + y * b = target` with `a > b > 0`. */
+function solveTwoLots(a: bigint, b: bigint, target: bigint): [bigint, bigint] | null {
+    const d = gcd(a, b);
+    if (target % d !== 0n) return null;
+    const a1 = a / d;
+    const b1 = b / d;
+    const t1 = target / d;
+    const y = ((t1 % a1) * modInverse(b1, a1)) % a1;
+    const rem = t1 - y * b1;
+    if (rem < 0n) return null;
+    return [rem / a1, y];
+}
+
+const EXACT_DP_LIMIT = 200_000n;
+const EXACT_BNB_NODE_LIMIT = 250_000;
+
+/**
+ * Exact minimum-shard unbounded coin-change solver for descending-sorted `candidates`.
+ * Uses O(k) greedy for divisibility chains, O(log c) closed-form for 2 denominations,
+ * exact 1D DP for small scaled targets, and branch-and-bound with a 2-coin leaf solver otherwise.
+ */
+function solveExactLots(candidates: readonly bigint[], totalSats: bigint): bigint[] | null {
+    const k = candidates.length;
+    const isDivisibilityChain = candidates.every((c, i) => i === 0 || candidates[i - 1] % c === 0n);
+    if (isDivisibilityChain) {
+        const counts = new Array<bigint>(k).fill(0n);
+        let rem = totalSats;
+        for (let i = 0; i < k; i++) {
+            const c = candidates[i];
+            if (rem < c) continue;
+            counts[i] = rem / c;
+            rem %= c;
+        }
+        return rem === 0n ? counts : null;
+    }
+
+    const g = candidates.reduce((acc, c) => gcd(acc, c));
+    if (totalSats % g !== 0n) return null;
+    const scaled = candidates.map((c) => c / g);
+    const target = totalSats / g;
+
+    if (k === 2) {
+        const pair = solveTwoLots(scaled[0], scaled[1], target);
+        return pair ? [pair[0], pair[1]] : null;
+    }
+
+    if (target <= EXACT_DP_LIMIT) {
+        const n = Number(target);
+        const INF = 0x7fffffff;
+        const dp = new Int32Array(n + 1).fill(INF);
+        const choice = new Int16Array(n + 1).fill(-1);
+        dp[0] = 0;
+        for (let i = 0; i < k; i++) {
+            const w = Number(scaled[i]);
+            if (w > n) continue;
+            for (let s = w; s <= n; s++) {
+                const prev = dp[s - w];
+                if (prev !== INF && prev + 1 < dp[s]) {
+                    dp[s] = prev + 1;
+                    choice[s] = i;
+                }
+            }
+        }
+        if (dp[n] === INF) return null;
+        const counts = new Array<bigint>(k).fill(0n);
+        for (let s = n; s > 0; ) {
+            const i = choice[s];
+            counts[i] += 1n;
+            s -= Number(scaled[i]);
+        }
+        return counts;
+    }
+
+    const suffixGcd = new Array<bigint>(k);
+    suffixGcd[k - 1] = scaled[k - 1];
+    for (let i = k - 2; i >= 0; i--) suffixGcd[i] = gcd(scaled[i], suffixGcd[i + 1]);
+
+    let bestTotal: bigint | null = null;
+    let bestCounts: bigint[] | null = null;
+    const current = new Array<bigint>(k).fill(0n);
+    let nodes = 0;
+
+    const search = (idx: number, rem: bigint, used: bigint): void => {
+        if (++nodes > EXACT_BNB_NODE_LIMIT) {
+            throw new Error("custom lot allocation exceeded search budget; use compatible lots");
+        }
+        if (rem === 0n) {
+            if (bestTotal === null || used < bestTotal) {
+                bestTotal = used;
+                bestCounts = current.slice();
+            }
+            return;
+        }
+        if (rem % suffixGcd[idx] !== 0n) return;
+        const c = scaled[idx];
+        const minAdd = (rem + c - 1n) / c;
+        if (bestTotal !== null && used + minAdd >= bestTotal) return;
+
+        if (idx === k - 2) {
+            const pair = solveTwoLots(scaled[k - 2], scaled[k - 1], rem);
+            if (!pair) return;
+            const total = used + pair[0] + pair[1];
+            if (bestTotal === null || total < bestTotal) {
+                bestTotal = total;
+                current[k - 2] = pair[0];
+                current[k - 1] = pair[1];
+                bestCounts = current.slice();
+                current[k - 2] = 0n;
+                current[k - 1] = 0n;
+            }
+            return;
+        }
+
+        const nextC = scaled[idx + 1];
+        const maxTake = rem / c;
+        for (let take = maxTake; take >= 0n; take--) {
+            const remAfter = rem - take * c;
+            const minRest = remAfter === 0n ? 0n : (remAfter + nextC - 1n) / nextC;
+            // `take + ceil((rem - take * c) / nextC)` is non-decreasing as `take` falls (c > nextC).
+            if (bestTotal !== null && used + take + minRest >= bestTotal) break;
+            current[idx] = take;
+            search(idx + 1, remAfter, used + take);
+        }
+        current[idx] = 0n;
+    };
+
+    search(0, target, 0n);
+    return bestCounts;
+}
+
+export type L1SettlementFunding =
+    | { mode: "sponsored" }
+    | { mode: "max-fee" }
+    | { mode: "self-paid"; feePerShardSats: bigint };
+
+export type RegroupingOptions =
+    | { rail: "vtxo" }
+    | {
+          rail: "l1";
+          /** Series `maxSettleFeeSats` cap (`0..MAX_SETTLE_FEE_SATS`). */
+          maxSettleFeeSats: bigint;
+          /**
+           * L1 settlement funding scenario. Defaults to `{ mode: "max-fee" }`, matching
+           * `OptionShard.settle()` and `OptionShard.settleFallback()`.
+           */
+          funding?: L1SettlementFunding;
+      };
+
+export interface RegroupingTotals {
+    longSats: bigint;
+    shortSats: bigint;
+    /** Total sats deducted from shards for settlement (`minerFeeSats + anchorSats`). */
+    feeSats: bigint;
+    /** Miner fee portion of `feeSats` (`feeSats - anchorSats`). */
+    minerFeeSats: bigint;
+    /** P2A anchor portion of `feeSats` (`ANCHOR_SATS` per self-paid L1 shard, `0n` if sponsored/VTXO). */
+    anchorSats: bigint;
+}
+
 export interface RegroupingComparison {
-    before: { longSats: bigint; shortSats: bigint; feeSats: bigint };
-    after: { longSats: bigint; shortSats: bigint; feeSats: bigint };
+    before: RegroupingTotals;
+    after: RegroupingTotals;
     /** Positive means Long gains under the regrouped sizes; negative means Long loses. */
     longDeltaSats: bigint;
     /** Positive means Short gains under the regrouped sizes; negative means Short loses. */
     shortDeltaSats: bigint;
+    /** Positive means regrouping increases total settlement deductions (miner fees + anchors). */
+    feeDeltaSats: bigint;
 }
 
 /**
  * Compare exact settlement payouts before and after a proposed `split` or `merge` at
- * `settlementCents`, so both owners can review any dust-cutoff or fee change before signing.
+ * `settlementCents`, so both owners can review any dust-cutoff, anchor, or miner-fee change
+ * before signing.
+ *
+ * For L1, `funding` defaults to `{ mode: "max-fee" }` — matching `OptionShard.settle()`'s
+ * default fee (`maxSettleFeeSats >= ANCHOR_SATS ? maxSettleFeeSats : 0n`). Self-paid fees are
+ * validated with the same rules as `OptionShard.settle()` (`ANCHOR_SATS <= fee <= maxSettleFeeSats`
+ * and `fee * 20 <= shardSats`).
  */
 export function compareShardRegrouping(
     terms: SeriesPayoffTerms,
     settlementCents: bigint,
     beforeShards: readonly bigint[],
     afterShards: readonly bigint[],
-    opts: { rail: "vtxo" } | { rail: "l1"; feePerShardSats?: bigint },
+    opts: RegroupingOptions,
 ): RegroupingComparison {
     const sum = (xs: readonly bigint[]) => xs.reduce((a, b) => a + b, 0n);
     assertValid("regrouping comparison", {
         nonEmpty: beforeShards.length > 0 && afterShards.length > 0,
         conservesCollateral: sum(beforeShards) === sum(afterShards),
     });
-    const evalAll = (shards: readonly bigint[]) => {
+
+    let l1FeePerShard = 0n;
+    if (opts.rail === "l1") {
+        const defaultFee = defaultSettleFeeSats(opts.maxSettleFeeSats);
+        const funding = opts.funding ?? { mode: "max-fee" };
+        if (funding.mode === "sponsored") {
+            l1FeePerShard = 0n;
+        } else if (funding.mode === "max-fee") {
+            l1FeePerShard = defaultFee;
+        } else {
+            assertValid("regrouping settlement fee", {
+                feePerShardSats:
+                    funding.feePerShardSats >= ANCHOR_SATS &&
+                    funding.feePerShardSats <= opts.maxSettleFeeSats,
+            });
+            l1FeePerShard = funding.feePerShardSats;
+        }
+    }
+
+    const evalAll = (shards: readonly bigint[]): RegroupingTotals => {
         let longSats = 0n;
         let shortSats = 0n;
         let feeSats = 0n;
+        let minerFeeSats = 0n;
+        let anchorSats = 0n;
         for (const q of shards) {
             if (opts.rail === "vtxo") {
                 const s = settleVtxoPayouts(terms, settlementCents, q);
                 longSats += s.longSats;
                 shortSats += s.shortSats;
             } else {
-                const s = settlePayouts(terms, settlementCents, q, opts.feePerShardSats ?? 0n);
+                const s = settlePayouts(terms, settlementCents, q, l1FeePerShard);
                 longSats += s.longSats;
                 shortSats += s.shortSats;
                 feeSats += s.feeSats;
+                if (s.feeSats > 0n) {
+                    anchorSats += ANCHOR_SATS;
+                    minerFeeSats += s.feeSats - ANCHOR_SATS;
+                }
             }
         }
-        return { longSats, shortSats, feeSats };
+        return { longSats, shortSats, feeSats, minerFeeSats, anchorSats };
     };
     const before = evalAll(beforeShards);
     const after = evalAll(afterShards);
@@ -340,6 +588,7 @@ export function compareShardRegrouping(
         after,
         longDeltaSats: after.longSats - before.longSats,
         shortDeltaSats: after.shortSats - before.shortSats,
+        feeDeltaSats: after.feeSats - before.feeSats,
     };
 }
 
