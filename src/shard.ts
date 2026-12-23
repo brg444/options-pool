@@ -150,6 +150,21 @@ export class OptionShard {
         );
     }
 
+    /**
+     * Outputs (`count` identical shard UTXOs + one `OP_RETURN` state packet 32) to mint `count`
+     * fixed-lot shards in a single L1 transaction.
+     */
+    mintLotsOutputs(lotSats: bigint, count: number, state: ShardState): TxOutput[] {
+        assertValid("mint lots", { count: Number.isInteger(count) && count >= 1 });
+        const [shardOut, extOut] = this.mintOutputs(lotSats, state);
+        const outputs: TxOutput[] = [];
+        for (let i = 0; i < count; i++) {
+            outputs.push({ script: shardOut.script, amount: shardOut.amount });
+        }
+        outputs.push(extOut);
+        return outputs;
+    }
+
     transferDigest(
         coin: Pick<ShardCoin, "txid" | "vout">,
         side: Side,
