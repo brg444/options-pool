@@ -131,6 +131,16 @@ async function balanceAt(pkScript: Uint8Array): Promise<bigint> {
     return vtxos.reduce((sum, v) => sum + BigInt(v.value), 0n);
 }
 
+async function waitForBalance(pkScript: Uint8Array, expectedSats: bigint): Promise<bigint> {
+    let last = 0n;
+    for (let attempt = 0; attempt < 60; attempt++) {
+        last = await balanceAt(pkScript);
+        if (last === expectedSats) return last;
+        await sleep(500);
+    }
+    return last;
+}
+
 async function runPool<T, R>(
     items: readonly T[],
     concurrency: number,
@@ -297,7 +307,7 @@ describe("Fixed-lot OptionShardVtxo multi-lot benchmark (arkd v0.9.29)", () => {
         const tNetBurn = performance.now();
         await runPool(netBurnBuilders, 5, (b) => b.send());
         const netBurnMs = Math.round(performance.now() - tNetBurn);
-        expect(await balanceAt(mm.pkScript)).toBe(50_000n);
+        expect(await waitForBalance(mm.pkScript, 50_000n)).toBe(50_000n);
         metrics.push(
             `netBurn 5 pairs (5 arkTxs, conc=5, 50k freed): ${netBurnMs} ms (${(netBurnMs / 5).toFixed(0)} ms/pair)`,
         );
@@ -332,20 +342,12 @@ describe("Fixed-lot OptionShardVtxo multi-lot benchmark (arkd v0.9.29)", () => {
         await runPool(settleBuilders, 5, (b) => b.send());
         const settleMs = Math.round(performance.now() - tSettle);
 
-        // Wait for all 25 payouts to land in indexer and verify exact sat conservation (0 fees).
-        for (let attempt = 0; attempt < 60; attempt++) {
-            const eveBal = await balanceAt(eve.pkScript);
-            const bobBal = await balanceAt(bob.pkScript);
-            if (
-                eveBal === quote.preview!.totalLongSats &&
-                bobBal === quote.preview!.totalShortSats
-            ) {
-                break;
-            }
-            await sleep(500);
-        }
-        expect(await balanceAt(eve.pkScript)).toBe(quote.preview!.totalLongSats);
-        expect(await balanceAt(bob.pkScript)).toBe(quote.preview!.totalShortSats);
+        expect(await waitForBalance(eve.pkScript, quote.preview!.totalLongSats)).toBe(
+            quote.preview!.totalLongSats,
+        );
+        expect(await waitForBalance(bob.pkScript, quote.preview!.totalShortSats)).toBe(
+            quote.preview!.totalShortSats,
+        );
         metrics.push(
             `settleFallback 25 lots (25 arkTxs, conc=5, 0 fee): ${settleMs} ms (${(settleMs / 25).toFixed(0)} ms/lot)`,
         );
