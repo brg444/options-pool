@@ -126,11 +126,12 @@ owner state on native offchain Arkade VTXOs:
 
 | Arkade Script in `contracts/` | TypeScript in `src/` | Public API (`src/index.ts`) |
 | --- | --- | --- |
-| `option_shard.ark` | `shard.ts` | `OptionShard` (`create`, `mintOutputs`, `transfer`, `fillSale`, `split`, `merge`, `burn`, `netBurn`, `settle`, `settleFallback`, `refresh`, digests) |
+| `option_shard.ark` | `shard.ts` | `OptionShard` (`create`, `mintOutputs`, `mintLotsOutputs`, `compareRegrouping`, `transfer`, `fillSale`, `split`, `merge`, `burn`, `netBurn`, `settle`, `settleFallback`, `refresh`, digests) |
 | `funding_coin.ark` | `funding.ts` | `FundingCoin` (`create`, `depositOutputs`, `input`, `withdraw`), `FundingInput`, `OWNER_PACKET_TYPE` |
-| `option_shard_vtxo.ark` | `vtxo-shard.ts` | `OptionShardVtxo` (`create`, `mintOutputs`, `buildMintTx`, `transfer`, `fillSale`, `split`, `merge`, `burn`, `netBurn`, `settle`, `settleFallback`, `buildReboardProof`, `reboard`, digests), `MIN_VTXO_MINT_SATS`, `VtxoShardTerms`, `ReboardParty` |
+| `option_shard_vtxo.ark` | `vtxo-shard.ts` | `OptionShardVtxo` (`create`, `mintOutputs`, `mintLotsOutputs`, `buildMintTx`, `buildMintLotsTx`, `compareRegrouping`, `transfer`, `fillSale`, `split`, `merge`, `burn`, `netBurn`, `settle`, `settleFallback`, `buildReboardProof`, `reboard`, digests), `MIN_VTXO_MINT_SATS`, `VtxoShardTerms`, `ReboardParty` |
+| *(fixed-lot listed markets)* | `listed.ts` | `ListedVtxoSeries`, `ListedOnchainSeries`, `validateListedPolicy`, `resolveListedContracts`, `quoteListedSeries`, `assertListedLot` |
 | `lib/shard_common.ark` | `state.ts`, `bytes.ts` | `encodeShardState`, `decodeShardState`, `p2trScript`, `scriptProgram`, `SHARD_STATE_SIZE`, `ShardState`, `Side` |
-| `lib/series_payoffs.ark` | `payoff.ts` | `SeriesKind`, `longPayoff`, `shortPayoff`, `maxLongPayoff`, `settlePayouts`, `settleVtxoPayouts`, `MIN_MINT_SATS`, `MIN_VTXO_MINT_SATS`, `MAX_SETTLE_FEE_SATS`, `MIN_PAYOUT_SATS`, `MIN_VTXO_PAYOUT_SATS`, `DUST_SATS` |
+| `lib/series_payoffs.ark` | `payoff.ts` | `SeriesKind`, `longPayoff`, `shortPayoff`, `maxLongPayoff`, `minViableCollateralSats`, `planStandardLots`, `compareShardRegrouping`, `defaultSettleFeeSats`, `settlePayouts`, `settleVtxoPayouts`, `STANDARD_LOTS_SATS`, `MIN_MINT_SATS`, `MIN_VTXO_MINT_SATS`, `MAX_SETTLE_FEE_SATS`, `MIN_PAYOUT_SATS`, `MIN_VTXO_PAYOUT_SATS`, `DUST_SATS` |
 | `lib/dia_csfs.ark` | `fixing.ts` | `centsOf`, `fixingDigest`, `fallbackFixingDigest`, `FALLBACK_DELAY_SECONDS`, `DiaPrint`, `QuorumSignature` |
 | *(L1 PSBT composer & SDK boundary)* | `onchain.ts`, `sdk-internals.ts` | `OnchainSpend`, `encodeShardMintOutputs`, `ANCHOR_SATS`, `ANCHOR_SCRIPT`, `STATE_PACKET_TYPE`, `ShardCoin`, `TxOutput` |
 | *(BIP-68 timelocks)* | `timelock.ts` | `CONFIRMATIONS` |

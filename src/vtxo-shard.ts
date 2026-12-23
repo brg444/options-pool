@@ -131,6 +131,21 @@ export class OptionShardVtxo {
         ];
     }
 
+    /**
+     * Outputs (`count` identical shard VTXOs + one `OP_RETURN` state packet 32) to mint `count`
+     * fixed-lot offchain shards in a single Arkade transaction.
+     */
+    mintLotsOutputs(lotSats: bigint, count: number, state: ShardState): TxOutput[] {
+        assertValid("vtxo shard mint lots", { count: Number.isInteger(count) && count >= 1 });
+        const [shardOut, extOut] = this.mintOutputs(lotSats, state);
+        const outputs: TxOutput[] = [];
+        for (let i = 0; i < count; i++) {
+            outputs.push({ script: shardOut.script, amount: shardOut.amount });
+        }
+        outputs.push(extOut);
+        return outputs;
+    }
+
     /** Build an offchain Arkade mint tx (`arkTx` + `checkpoints`) funded by ordinary wallet VTXOs. */
     buildMintTx(
         coins: ArkTxInput[],
@@ -138,14 +153,27 @@ export class OptionShardVtxo {
         state: ShardState,
         changeScript?: Uint8Array,
     ): { arkTx: Transaction; checkpoints: Transaction[] } {
+        return this.buildMintLotsTx(coins, collateralSats, 1, state, changeScript);
+    }
+
+    /** Build ONE offchain Arkade mint tx creating `count` identical `lotSats` shard VTXOs. */
+    buildMintLotsTx(
+        coins: ArkTxInput[],
+        lotSats: bigint,
+        count: number,
+        state: ShardState,
+        changeScript?: Uint8Array,
+    ): { arkTx: Transaction; checkpoints: Transaction[] } {
+        assertValid("vtxo shard mint lots", { count: Number.isInteger(count) && count >= 1 });
+        const totalCollateral = lotSats * BigInt(count);
         const totalIn = coins.reduce((sum, c) => sum + BigInt(c.value), 0n);
-        const surplus = totalIn - collateralSats;
+        const surplus = totalIn - totalCollateral;
         assertValid("vtxo shard mint", {
             inputs: coins.length > 0 && surplus >= 0n,
             change: surplus === 0n || (changeScript !== undefined && surplus > DUST_SATS),
         });
-        const [shardOut, extOut] = this.mintOutputs(collateralSats, state);
-        const outputs: TxOutput[] = [shardOut];
+        const outputs = this.mintLotsOutputs(lotSats, count, state);
+        const extOut = outputs.pop()!;
         if (surplus > 0n && changeScript) outputs.push({ script: changeScript, amount: surplus });
         outputs.push(extOut);
         return buildOffchainTx(coins, outputs, requireServerCheckpoint(this.client));
